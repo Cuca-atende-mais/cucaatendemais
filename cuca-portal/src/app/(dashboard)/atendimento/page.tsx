@@ -24,6 +24,7 @@ export default function AtendimentoPage() {
                     <ChatWindow
                         conversationId={activeConversationId}
                         moduloAtendimento="atendimentos_institucional"
+                        separadorPorDia
                         onBack={() => setActiveConversationId(null)}
                     />
                 }

@@ -40,6 +40,7 @@ function EmpregabilidadeMensagensConteudo() {
                     <ChatWindow
                         conversationId={activeConversationId}
                         moduloAtendimento="atendimentos_empregabilidade"
+                        separadorPorDia
                         onBack={() => setActiveConversationId(null)}
                     />
                 }
