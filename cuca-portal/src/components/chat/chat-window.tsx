@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, useRef } from "react";
+import { useEffect, useMemo, useState, useRef } from "react";
 import { createClient } from "@/lib/supabase/client";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { cn } from "@/lib/utils";
@@ -12,6 +12,8 @@ import { Button } from "@/components/ui/button";
 import { useUser } from "@/lib/auth/user-provider";
 import AnexoMensagem from "./anexo-mensagem";
 import { TextoMensagem } from "./texto-mensagem";
+import { BlocoDiaConversa } from "./separador-dia";
+import { agruparPorDia } from "@/lib/chat/separador-dia";
 
 interface ChatWindowProps {
     conversationId: string | null;
@@ -19,6 +21,10 @@ interface ChatWindowProps {
     /** Mobile: volta pra lista de conversas (esconde o chat, mostra a sidebar). Sem isso, o
      * botão de voltar não aparece — desktop não precisa, as 2 colunas já ficam lado a lado. */
     onBack?: () => void;
+    /** S-ATD-01: divide a conversa em blocos por dia ("Hoje", "Ontem", DD/MM/AAAA), com o rótulo
+     * preso no topo ao rolar. Ligado só nos dois módulos de atendimento (Institucional e
+     * Empregabilidade); nas demais telas fica desligado e a conversa continua como antes. */
+    separadorPorDia?: boolean;
 }
 
 type ChatLead = {
@@ -49,7 +55,7 @@ function errorMessage(error: unknown): string {
     return error instanceof Error ? error.message : String(error);
 }
 
-export default function ChatWindow({ conversationId, moduloAtendimento = 'atendimentos_institucional', onBack }: ChatWindowProps) {
+export default function ChatWindow({ conversationId, moduloAtendimento = 'atendimentos_institucional', onBack, separadorPorDia = false }: ChatWindowProps) {
     const { hasPermission } = useUser();
     const [messages, setMessages] = useState<ChatMessage[]>([]);
     const [conversation, setConversation] = useState<ChatConversation | null>(null);
@@ -61,6 +67,17 @@ export default function ChatWindow({ conversationId, moduloAtendimento = 'atendi
     const requestSeqRef = useRef(0);
     const loadControllerRef = useRef<AbortController | null>(null);
     const supabase = createClient();
+    // S-ATD-01: blocos por dia (fuso de Fortaleza). Recalcula quando chega mensagem nova.
+    // `inicio` é a posição da 1ª mensagem do bloco na lista inteira, usada pelo `isLastOfUser`.
+    const blocosDia = useMemo(() => {
+        if (!separadorPorDia) return [];
+        let inicio = 0;
+        return agruparPorDia(messages).map((bloco) => {
+            const comInicio = { ...bloco, inicio };
+            inicio += bloco.mensagens.length;
+            return comInicio;
+        });
+    }, [messages, separadorPorDia]);
 
     useEffect(() => {
         const requestSeq = ++requestSeqRef.current;
@@ -253,6 +270,60 @@ export default function ChatWindow({ conversationId, moduloAtendimento = 'atendi
         }
     }
 
+    // Índice na lista inteira (não no bloco do dia): o avatar só na última mensagem da sequência
+    // compara com a mensagem seguinte da conversa, com ou sem separador entre elas.
+    function renderMensagem(msg: ChatMessage, idx: number) {
+        const isLastOfUser = idx === messages.length - 1 || messages[idx + 1]?.remetente !== msg.remetente;
+        return (
+            <div
+                key={msg.id}
+                className={cn(
+                    "flex w-full animate-in fade-in slide-in-from-bottom-2 duration-300",
+                    msg.remetente === 'lead' ? "justify-start" : "justify-end"
+                )}
+            >
+                <div className={cn(
+                    // min-w-0 é o que falta pro flexbox de fato respeitar o max-w-[75%]: sem
+                    // isso, um item flex não encolhe abaixo da largura "natural" do conteúdo
+                    // (o texto sem quebrar), e a bolha empurra a página inteira pra largura
+                    // maior que a tela — foi o que causou o scroll horizontal no mobile.
+                    "max-w-[75%] min-w-0 flex items-end gap-2 group",
+                    msg.remetente === 'lead' ? "flex-row" : "flex-row-reverse"
+                )}>
+                    <Avatar className={cn(
+                        "h-7 w-7 border border-muted/50 shadow-sm transition-all shrink-0",
+                        !isLastOfUser && "opacity-0"
+                    )}>
+                        <AvatarFallback className={cn(
+                            "text-xs font-bold",
+                            msg.remetente === 'lead' ? "bg-muted" : "bg-primary/10 text-primary"
+                        )}>
+                            {msg.remetente === 'lead' ? <User className="h-3.5 w-3.5" /> : <Bot className="h-3.5 w-3.5" />}
+                        </AvatarFallback>
+                    </Avatar>
+                    <div className={cn(
+                        "px-4 py-2.5 rounded-2xl text-[13px] shadow-sm relative transition-all min-w-0",
+                        msg.remetente === 'lead'
+                            ? "bg-muted border border-border/50 rounded-bl-none text-foreground"
+                            : "bg-[#f2eee6] border border-stone-300/70 text-slate-950 rounded-br-none"
+                    )}>
+                        <TextoMensagem conteudo={msg.conteudo} />
+                        {msg.midia_url && (msg.tipo === "image" || msg.tipo === "document") && (
+                            <AnexoMensagem path={msg.midia_url} tipo={msg.tipo} />
+                        )}
+                        <div className={cn(
+                            "text-xs mt-1.5 flex items-center gap-1 opacity-60",
+                            msg.remetente === 'lead' ? "text-muted-foreground" : "text-slate-700"
+                        )}>
+                            {format(new Date(msg.created_at), "HH:mm")}
+                            {msg.remetente !== 'lead' && <ShieldCheck className="h-2 w-2" />}
+                        </div>
+                    </div>
+                </div>
+            </div>
+        );
+    }
+
     if (!conversationId) {
         return (
             <div className="flex-1 flex flex-col items-center justify-center h-full bg-card/20 backdrop-blur-md text-muted-foreground gap-3">
@@ -301,7 +372,14 @@ export default function ChatWindow({ conversationId, moduloAtendimento = 'atendi
             {/* Mensagens */}
             <div
                 ref={scrollRef}
-                className="flex-1 overflow-y-auto overflow-x-hidden p-3 md:p-6 space-y-4 relative z-10 scrollbar-thin scrollbar-thumb-primary/10"
+                className={cn(
+                    "flex-1 overflow-y-auto overflow-x-hidden space-y-4 relative z-10 scrollbar-thin scrollbar-thumb-primary/10",
+                    // S-ATD-01: com o separador, o padding de cima/baixo vai para dentro (no wrapper dos
+                    // blocos). O `sticky` é medido descontando o padding da área com rolagem, então com
+                    // `p-3`/`p-6` aqui o rótulo ficaria preso 12/24 px abaixo do topo, com os balões
+                    // passando nessa faixa. Sem padding vertical aqui, o `top-0` encosta no topo.
+                    separadorPorDia ? "px-3 md:px-6" : "p-3 md:p-6"
+                )}
             >
                 {loading ? (
                     <div className="flex flex-col items-center justify-center h-full space-y-4 opacity-50">
@@ -313,57 +391,17 @@ export default function ChatWindow({ conversationId, moduloAtendimento = 'atendi
                         Nenhuma mensagem ainda
                     </div>
                 ) : (
-                    messages.map((msg, idx) => {
-                        const isLastOfUser = idx === messages.length - 1 || messages[idx + 1]?.remetente !== msg.remetente;
-                        return (
-                            <div
-                                key={msg.id}
-                                className={cn(
-                                    "flex w-full animate-in fade-in slide-in-from-bottom-2 duration-300",
-                                    msg.remetente === 'lead' ? "justify-start" : "justify-end"
-                                )}
-                            >
-                                <div className={cn(
-                                    // min-w-0 é o que falta pro flexbox de fato respeitar o max-w-[75%]: sem
-                                    // isso, um item flex não encolhe abaixo da largura "natural" do conteúdo
-                                    // (o texto sem quebrar), e a bolha empurra a página inteira pra largura
-                                    // maior que a tela — foi o que causou o scroll horizontal no mobile.
-                                    "max-w-[75%] min-w-0 flex items-end gap-2 group",
-                                    msg.remetente === 'lead' ? "flex-row" : "flex-row-reverse"
-                                )}>
-                                    <Avatar className={cn(
-                                        "h-7 w-7 border border-muted/50 shadow-sm transition-all shrink-0",
-                                        !isLastOfUser && "opacity-0"
-                                    )}>
-                                        <AvatarFallback className={cn(
-                                            "text-xs font-bold",
-                                            msg.remetente === 'lead' ? "bg-muted" : "bg-primary/10 text-primary"
-                                        )}>
-                                            {msg.remetente === 'lead' ? <User className="h-3.5 w-3.5" /> : <Bot className="h-3.5 w-3.5" />}
-                                        </AvatarFallback>
-                                    </Avatar>
-                                    <div className={cn(
-                                        "px-4 py-2.5 rounded-2xl text-[13px] shadow-sm relative transition-all min-w-0",
-                                        msg.remetente === 'lead'
-                                            ? "bg-muted border border-border/50 rounded-bl-none text-foreground"
-                                            : "bg-[#f2eee6] border border-stone-300/70 text-slate-950 rounded-br-none"
-                                    )}>
-                                        <TextoMensagem conteudo={msg.conteudo} />
-                                        {msg.midia_url && (msg.tipo === "image" || msg.tipo === "document") && (
-                                            <AnexoMensagem path={msg.midia_url} tipo={msg.tipo} />
-                                        )}
-                                        <div className={cn(
-                                            "text-xs mt-1.5 flex items-center gap-1 opacity-60",
-                                            msg.remetente === 'lead' ? "text-muted-foreground" : "text-slate-700"
-                                        )}>
-                                            {format(new Date(msg.created_at), "HH:mm")}
-                                            {msg.remetente !== 'lead' && <ShieldCheck className="h-2 w-2" />}
-                                        </div>
-                                    </div>
-                                </div>
-                            </div>
-                        );
-                    })
+                    separadorPorDia ? (
+                        <div className="py-3 md:py-6 space-y-4">
+                            {blocosDia.map((bloco) => (
+                                <BlocoDiaConversa key={bloco.id} rotulo={bloco.rotulo}>
+                                    {bloco.mensagens.map((msg, i) => renderMensagem(msg, bloco.inicio + i))}
+                                </BlocoDiaConversa>
+                            ))}
+                        </div>
+                    ) : (
+                        messages.map((msg, idx) => renderMensagem(msg, idx))
+                    )
                 )}
             </div>
 
