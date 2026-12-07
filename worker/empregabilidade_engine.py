@@ -13,6 +13,7 @@ import asyncio
 import hashlib
 import hmac
 import time
+import unicodedata
 import contextvars
 import threading
 from contextlib import asynccontextmanager
@@ -134,36 +135,56 @@ _ETAPAS_OFERTA_ATENDENTE = {
     # S-EMP-AUD-023 passo 2: novas etapas de listagem por cargo consolidado
     "listou_cargos_consolidados",
     "listou_ocorrencias_cargo",
-    # 2026-09-15: entrou junto com a correção do loop de "Siim". Entrar AQUI (e não num conjunto
-    # separado só pro contador) é deliberado: `_resetar_fluxo_por_inatividade` usa este mesmo
-    # conjunto, então a etapa ganha o contador de falhas E a expiração de 24h no mesmo passo.
-    # Adicionar só o contador reintroduziria o BUG-04 da S-EMP-AUD-033 — conversa dormente
-    # voltando e sendo escalada pra atendente logo na 1ª mensagem, com o contador velho intacto.
+    # 2026-09-15: entrou junto com a correção do loop de "Siim". Desde a S-ATD-02 a expiração de
+    # 24h vale para toda etapa não protegida, então este conjunto só controla o contador de falhas.
     "confirmando_interesse_vaga",
 }
 # S-EMP-AUD-033: BUG-04 da auditoria de 27/08 — uma conversa dormente há 9 dias voltou e foi
 # escalada pra atendente na 1ª mensagem, porque nenhuma etapa/contador tinha noção de tempo.
-# Decisão do Junior (2026-08-28): 24h de inatividade reseta a etapa. Aplica-se às 5 etapas de
-# `_ETAPAS_OFERTA_ATENDENTE` (reset total pro início) + `aguardando_confirmacao_candidatura`
-# (reset só se o link (HMAC, `_assinar_link_portal`) já tiver vencido — ver
-# `_resetar_fluxo_por_inatividade`). Fora dessas 6 etapas, não se aplica — fora do escopo desta
-# story (ver maintenance notes do Plano 029, `docs/.../029-expirar-etapa-...md`).
+# Decisão do Junior (2026-08-28): 24h de inatividade reseta a etapa. A S-ATD-02 estendeu a regra
+# para todas as etapas (ver `_ETAPAS_PROTEGIDAS_DO_RESET` logo abaixo).
 _LIMIAR_INATIVIDADE_HORAS = 24
-# S-EMP-FSL-03 (AC6): as 3 etapas de coleta no chat também expiram por inatividade — conversa
-# parada no meio da coleta reseta como as demais, sem tratamento especial.
-# S-EMP-FSL-04: `oferta_banco_idade_fsl` (oferta de banco de talentos por corte de idade) entra no
-# mesmo raciocínio — sem tratamento especial.
-# S-EMP-FSL-06: `confirmando_reaproveitamento_dados` idem.
-# S-EMP-FSL-07: `escolhendo_areas_interesse` idem.
-# S-EMP-AUD-040: `fora_horario_aguardando_assunto` idem — sem isso, um lead que recebe o aviso
-# de horário e nunca responde ficaria preso nessa etapa indefinidamente (achado do impact
-# analysis da story, Item C).
-_ETAPAS_EXPIRAM_POR_INATIVIDADE = _ETAPAS_OFERTA_ATENDENTE | {
+# S-ATD-02 (decisão do Junior, 07/12/2026): regra invertida. Antes só uma lista fechada de etapas
+# expirava (`_ETAPAS_EXPIRAM_POR_INATIVIDADE`, removida) e qualquer etapa fora dela prendia o lead
+# para sempre na pergunta antiga. Agora TODA etapa expira depois de `_LIMIAR_INATIVIDADE_HORAS`,
+# inclusive etapas criadas no futuro, exceto as protegidas abaixo (ver `_limiar_inatividade_horas`):
+#   - `aguardando_confirmacao_candidatura`: enquanto `link_candidatura` estiver válido;
+#   - `aguardando_retorno_*`: enquanto o link do formulário (48h) estiver válido, para o aviso
+#     proativo de `_empregabilidade_notify_tick` continuar achando a conversa pela etapa;
+#   - `confirmando_presenca_telefone`: sem prazo, nunca expira por inatividade.
+_ETAPAS_RETORNO_FORMULARIO = (
+    "aguardando_retorno_vaga",
+    "aguardando_retorno_edicao",
+    "aguardando_retorno_selecao",
+)
+_ETAPAS_PROTEGIDAS_DO_RESET = frozenset({
     "aguardando_confirmacao_candidatura",
-    "coletando_data_nascimento", "coletando_pcd", "coletando_ou_confirmando_curriculo",
-    "oferta_banco_idade_fsl", "confirmando_reaproveitamento_dados", "escolhendo_areas_interesse",
-    "fora_horario_aguardando_assunto",
+    *_ETAPAS_RETORNO_FORMULARIO,
+    "confirmando_presenca_telefone",
+})
+# Validade do link do formulário do portal (`_assinar_link_portal`, padrão 48h). Usada para gravar
+# `link_formulario_exp` no fluxo e como prazo de proteção das conversas que já estavam numa etapa
+# `aguardando_retorno_*` antes desse campo existir.
+_TTL_LINK_FORMULARIO_HORAS = 48
+# Marcadores que o portal grava no fluxo quando o formulário é preenchido. Enquanto um deles está
+# no fluxo, a confirmação ainda não foi entregue (o aviso proativo só troca a etapa quando o envio
+# dá certo), e o reset apagaria o número da vaga/candidatura antes de a empresa ou o lead recebê-lo.
+_MARCADORES_CONFIRMACAO_PENDENTE = {
+    "aguardando_retorno_vaga": ("vaga_criada_id",),
+    "aguardando_retorno_selecao": ("vaga_criada_id",),
+    "aguardando_retorno_edicao": ("vaga_editada_id",),
+    "aguardando_confirmacao_candidatura": ("candidatura_criada_id", "curriculo_publico_salvo"),
 }
+# Campos que a empresa leva para depois do reset (ela continua reconhecida pelo bot).
+_CAMPOS_VINCULO_EMPRESA = ("empresa_id", "empresa_nome", "empresa_nome_exibicao", "cnpj")
+# Campos do lead que sobrevivem ao reset (só aceleram uma próxima candidatura).
+_CAMPOS_PRESERVADOS_RESET_PUBLICO = ("historico_vagas_aplicadas", "nome_candidato_prefill")
+# Saudação curta isolada ("oi", "bom dia", "???"), sem nenhum pedido junto. Aplicada sobre o texto
+# já normalizado por `_normalizar_texto_saudacao` (minúsculo, sem acento, sem pontuação).
+_REGEX_SAUDACAO = re.compile(
+    r"^(?:(?:o+i+e*|ola+|opa+|e+ ?a+i+|eae|bo[mn] ?dia+|boa ?tarde|boa ?noite|tudo bem|tudo bom|"
+    r"tudo certo|td bem|blz|beleza|hello|hi)(?: |$))+$"
+)
 _ETAPA_ANTERIOR = {
     "listou_categorias": "inicio",
     "listou_vagas": "listou_categorias",
@@ -210,6 +231,13 @@ def _assinar_link_portal(path: str, params: dict, ttl_horas: int = 48) -> str:
     canonical = urlencode(sorted(signed_params.items()))
     sig = hmac.new(_LINK_SECRET.encode(), canonical.encode(), hashlib.sha256).hexdigest()
     return f"{PORTAL_URL}{path}?{urlencode({**signed_params, 'sig': sig})}"
+
+
+def _exp_link_formulario() -> int:
+    """S-ATD-02 (AC2): momento (epoch) em que vence o link do formulário recém-gerado. Gravado no
+    fluxo como `link_formulario_exp` junto com a etapa `aguardando_retorno_*`, porque o link em si
+    não é guardado e, sem `EMPREGABILIDADE_LINK_SECRET`, nem leva `exp` na URL."""
+    return int(time.time()) + _TTL_LINK_FORMULARIO_HORAS * 3600
 
 
 def _link_candidatura_ainda_valido(link: str) -> bool:
@@ -571,52 +599,181 @@ def _parse_timestamp_pg(valor: str | None):
         return None
 
 
+# S-ATD-02: marcador de "a conversa não tem nenhuma interação anterior registrada, nem em
+# `mensagens` nem em `mensagens_arquivo`". Diferente de `None`, que significa "não deu para saber"
+# (erro de consulta) e nunca dispara reset.
+_SEM_INTERACAO_ANTERIOR = object()
+# Quantas linhas recentes de `mensagens` olhar para achar a última resposta antes da rajada atual.
+_LIMITE_LINHAS_ULTIMA_INTERACAO = 50
+
+
+def _linhas_da_consulta(res) -> list | None:
+    """Devolve as linhas só quando a consulta trouxe uma lista de verdade. Qualquer outra coisa
+    (erro, cliente indisponível) vira `None`, tratado como "não deu para saber"."""
+    dados = getattr(res, "data", None)
+    return dados if isinstance(dados, list) else None
+
+
 async def _obter_ultima_interacao_anterior(conversa_id: str):
-    """S-EMP-AUD-033: `conversas.ultima_mensagem_em` está sempre `null` no canal Empregabilidade
-    (confirmado em produção, 2026-08-28, 100% das 20 conversas mais recentes) — calcula direto
-    via `mensagens`. A mensagem que disparou este processamento já foi inserida ANTES deste
-    handler rodar (`meta_adapter_inbound.py`, bloco "DB C — inserir Mensagem inbound"), então a
-    mais recente é sempre a mensagem atual — queremos a PENÚLTIMA, que é o que de fato mede
-    quanto tempo a conversa ficou parada antes dela chegar. Retorna `None` se não houver
-    mensagem anterior (conversa nova de fato, nada a medir)."""
-    def _query():
+    """Momento da última interação ANTERIOR à mensagem que está sendo processada, para medir quanto
+    tempo a conversa ficou parada (S-EMP-AUD-033). `conversas.ultima_mensagem_em` é sempre nula
+    neste canal, por isso a conta é feita em cima das mensagens.
+
+    A mensagem atual já foi gravada antes deste handler rodar (`meta_adapter_inbound.py`, bloco
+    "DB C"), e o debounce de 10s grava cada mensagem de uma rajada na chegada mas só despacha a
+    última. Por isso a referência é a última mensagem que NÃO é do lead (resposta do bot ou da
+    atendente) antes da sequência atual de mensagens do lead (S-ATD-02). Medir pela penúltima
+    linha, como antes, fazia um "Oi" + "bom dia" mandado em sequência nunca resetar.
+
+    S-ATD-02 (AC4): a limpeza diária apaga de `mensagens` o que tem mais de 60 dias (a cópia fica
+    em `mensagens_arquivo`). Quando a referência não está mais em `mensagens`, busca no arquivo.
+
+    Retorna o `datetime`, `_SEM_INTERACAO_ANTERIOR` (nenhuma resposta registrada nas duas tabelas)
+    ou `None` (consulta falhou: não reseta nada)."""
+    def _query_recentes():
         return (
             supabase.table("mensagens")
-            .select("created_at")
+            .select("created_at, remetente")
             .eq("conversa_id", conversa_id)
             .order("created_at", desc=True)
-            .limit(2)
+            .limit(_LIMITE_LINHAS_ULTIMA_INTERACAO)
             .execute()
         )
-    res = await _supabase_to_thread(_query)
-    linhas = res.data or []
-    if len(linhas) < 2:
+    try:
+        linhas = _linhas_da_consulta(await _supabase_to_thread(_query_recentes))
+    except Exception as exc:  # noqa: BLE001 — sem a referência, o certo é não resetar
+        logger.warning("[inatividade] falha ao ler mensagens da conversa %s: %s", conversa_id, exc)
         return None
-    return _parse_timestamp_pg(linhas[1].get("created_at"))
+    if linhas is None:
+        return None
+
+    # A 1ª linha é a mensagem atual. Pula também as outras mensagens do lead da mesma rajada.
+    for linha in linhas[1:]:
+        if linha.get("remetente") != "lead":
+            return _parse_timestamp_pg(linha.get("created_at"))
+
+    if len(linhas) >= _LIMITE_LINHAS_ULTIMA_INTERACAO:
+        # Sequência longa só de mensagens do lead: usa a mais antiga lida como referência.
+        return _parse_timestamp_pg(linhas[-1].get("created_at"))
+
+    mais_antiga_lida = linhas[-1].get("created_at") if linhas else None
+
+    def _query_arquivo():
+        consulta = (
+            supabase.table("mensagens_arquivo")
+            .select("created_at")
+            .eq("conversa_id", conversa_id)
+            .eq("origem", "mensagens")
+            .neq("remetente", "lead")
+        )
+        if mais_antiga_lida:
+            consulta = consulta.lt("created_at", mais_antiga_lida)
+        return consulta.order("created_at", desc=True).limit(1).execute()
+    try:
+        linhas_arquivo = _linhas_da_consulta(await _supabase_to_thread(_query_arquivo))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[inatividade] falha ao ler mensagens_arquivo da conversa %s: %s", conversa_id, exc)
+        return None
+    if linhas_arquivo is None:
+        return None
+    if linhas_arquivo:
+        return _parse_timestamp_pg(linhas_arquivo[0].get("created_at"))
+    return _SEM_INTERACAO_ANTERIOR
 
 
-def _resetar_fluxo_por_inatividade(fluxo: dict, etapa_atual: str) -> dict:
-    """S-EMP-AUD-033: decisão do Junior (2026-08-28) — reset total pro início nas 5 etapas de
-    `_ETAPAS_OFERTA_ATENDENTE`; em `aguardando_confirmacao_candidatura`, só reseta se o link já
-    tiver vencido (progresso recuperável enquanto ele funciona, não faz sentido descartar).
-    S-EMP-AUD-040 acrescenta `fora_horario_aguardando_assunto` com o mesmo reset total das
-    etapas de coleta no chat, abaixo — sem link ou dado a preservar. Fora dessas etapas, não faz
-    nada (fora do escopo desta story)."""
-    if etapa_atual == "aguardando_confirmacao_candidatura":
+def _limiar_inatividade_horas(fluxo: dict, etapa: str, agora_ts: float | None = None) -> float | None:
+    """S-ATD-02 (AC1, AC2): quantas horas parada a etapa aguenta antes de expirar. `None` = a
+    etapa está protegida agora e não expira. Toda etapa não protegida usa
+    `_LIMIAR_INATIVIDADE_HORAS`, inclusive etapas que ainda não existem."""
+    agora_ts = time.time() if agora_ts is None else agora_ts
+    if etapa == "confirmando_presenca_telefone":
+        return None
+    # Formulário já preenchido, confirmação ainda não entregue: a próxima mensagem cai no handler
+    # da etapa, que entrega a confirmação e segue (impacto previsto no AC2 da S-ATD-02).
+    if any(fluxo.get(m) for m in _MARCADORES_CONFIRMACAO_PENDENTE.get(etapa, ())):
+        return None
+    if etapa == "aguardando_confirmacao_candidatura":
         if _link_candidatura_ainda_valido(fluxo.get("link_candidatura", "")):
-            return fluxo
-        return {"perfil": fluxo.get("perfil"), "etapa": "inicio"}
-    if etapa_atual in _ETAPAS_OFERTA_ATENDENTE:
-        return {"perfil": fluxo.get("perfil"), "etapa": "inicio"}
-    # S-EMP-FSL-03 (AC6): coleta no chat parada há 24h → reset total pro início (não há link a
-    # preservar como no caso acima; o anexo pendente, se houver, expira sozinho no bucket).
-    if etapa_atual in _ETAPAS_COLETA_CHAT_FSL:
-        return {"perfil": fluxo.get("perfil"), "etapa": "inicio"}
-    # S-EMP-AUD-040: lead avisado do horário e nunca respondeu → reset total, mesmo padrão dos
-    # dois casos acima (não há progresso a preservar aqui, diferente do link de candidatura).
-    if etapa_atual == "fora_horario_aguardando_assunto":
-        return {"perfil": fluxo.get("perfil"), "etapa": "inicio"}
-    return fluxo
+            return None
+        return _LIMIAR_INATIVIDADE_HORAS
+    if etapa in _ETAPAS_RETORNO_FORMULARIO:
+        exp = fluxo.get("link_formulario_exp")
+        try:
+            exp = int(exp) if exp is not None else None
+        except (TypeError, ValueError):
+            exp = None
+        if exp is None:
+            # Conversa que já estava nesta etapa antes de o `exp` passar a ser gravado: conta as
+            # 48h do link a partir da última interação.
+            return _TTL_LINK_FORMULARIO_HORAS
+        if exp > agora_ts:
+            return None
+        return _LIMIAR_INATIVIDADE_HORAS
+    return _LIMIAR_INATIVIDADE_HORAS
+
+
+def _inatividade_venceu(fluxo: dict, etapa: str, ultima_interacao, agora=None) -> bool:
+    """S-ATD-02: decide se a etapa salva expirou. Sem etapa não há o que resetar (AC3). Sem
+    nenhuma interação anterior registrada, a etapa é tratada como vencida (AC4). Se a consulta
+    falhou (`None`), não reseta."""
+    from datetime import datetime, timedelta, timezone  # noqa: PLC0415
+    if not etapa:
+        return False
+    agora = agora or datetime.now(timezone.utc)
+    limiar = _limiar_inatividade_horas(fluxo, etapa, agora.timestamp())
+    if limiar is None:
+        return False
+    if ultima_interacao is _SEM_INTERACAO_ANTERIOR:
+        return True
+    if ultima_interacao is None:
+        return False
+    if ultima_interacao.tzinfo is None:
+        ultima_interacao = ultima_interacao.replace(tzinfo=timezone.utc)
+    return (agora - ultima_interacao) > timedelta(hours=limiar)
+
+
+def _resetar_fluxo_por_inatividade(fluxo: dict) -> dict:
+    """S-ATD-02 (AC6, AC7): estado da conversa depois de expirar por inatividade.
+
+    - Empresa já identificada (`empresa_id`): continua reconhecida e volta para o menu dela.
+    - Público e candidato: vão para `menu_inicial`, SEM `perfil` (com `perfil` a mensagem seria
+      roteada para `_processar_publico`/`_processar_candidato` antes do menu). Mantém só os dados
+      que aceleram uma próxima candidatura."""
+    if fluxo.get("empresa_id"):
+        novo = {"perfil": "empresa", "etapa": "menu_empresa_acoes"}
+        for campo in _CAMPOS_VINCULO_EMPRESA:
+            if fluxo.get(campo) is not None:
+                novo[campo] = fluxo[campo]
+        return novo
+    novo = {"etapa": "menu_inicial"}
+    for campo in _CAMPOS_PRESERVADOS_RESET_PUBLICO:
+        if campo in fluxo:
+            novo[campo] = fluxo[campo]
+    return novo
+
+
+def _normalizar_texto_saudacao(texto: str) -> str:
+    sem_acento = "".join(
+        c for c in unicodedata.normalize("NFKD", (texto or "").lower())
+        if not unicodedata.combining(c)
+    )
+    return " ".join(re.sub(r"[^a-z0-9]+", " ", sem_acento).split())
+
+
+def _eh_saudacao(texto: str) -> bool:
+    """S-ATD-02 (AC7): a mensagem é só uma saudação curta ("oi", "olá", "bom dia", "boa tarde",
+    "boa noite", "???" e variações), sem nenhum pedido junto. "Bom dia, quero ver vagas" NÃO é
+    saudação: segue para o menu processar o pedido. Reaproveitada pela S-ATD-10."""
+    bruto = (texto or "").strip()
+    if not bruto:
+        return False
+    normalizado = _normalizar_texto_saudacao(bruto)
+    if not normalizado:
+        # Só pontuação: "???" conta como saudação; emoji ou figurinha sozinhos, não.
+        return "?" in bruto
+    if len(normalizado.split()) > 6:
+        return False
+    return bool(_REGEX_SAUDACAO.match(normalizado))
 
 
 async def _ultima_mensagem_bot_async(conversa_id: str) -> str | None:
@@ -2270,6 +2427,7 @@ async def _processar_empresa(
         link_edicao = _assinar_link_portal(
             "/empregabilidade/vagas/editar",
             {"vaga_id": vaga_match["id"], "empresa_id": empresa_id},
+            ttl_horas=_TTL_LINK_FORMULARIO_HORAS,
         )
         await e(
             f"🔗 Acesse o link abaixo para editar a vaga *{vaga_match['titulo']}*:\n\n"
@@ -2280,6 +2438,7 @@ async def _processar_empresa(
         await _set_fluxo_async(conversa_id, {
             **fluxo,
             "etapa": "aguardando_retorno_edicao",
+            "link_formulario_exp": _exp_link_formulario(),
             "vaga_edicao_id": vaga_match["id"],
             "vaga_edicao_titulo": vaga_match["titulo"],
         })
@@ -2844,6 +3003,7 @@ async def _processar_empresa(
                     "email_responsavel": email_responsavel,
                     "telefone_responsavel": tel_digits,
                 },
+                ttl_horas=_TTL_LINK_FORMULARIO_HORAS,
             )
             await e(
                 "Ótimo! 🎯 Acesse o link abaixo para preencher os dados completos da vaga:\n\n"
@@ -2854,6 +3014,7 @@ async def _processar_empresa(
             await _set_fluxo_async(conversa_id, {
                 **fluxo,
                 "etapa": "aguardando_retorno_vaga",
+                "link_formulario_exp": _exp_link_formulario(),
             })
         elif t_tipo in ("2", "selecao", "seleção", "marcar", "marcar selecao", "marcar seleção", "evento"):
             link_selecao = _assinar_link_portal(
@@ -2864,6 +3025,7 @@ async def _processar_empresa(
                     "email_responsavel": email_responsavel,
                     "telefone_responsavel": tel_digits,
                 },
+                ttl_horas=_TTL_LINK_FORMULARIO_HORAS,
             )
             await e(
                 "Ótimo! 📋 Acesse o link abaixo para registrar o processo seletivo:\n\n"
@@ -2874,6 +3036,7 @@ async def _processar_empresa(
             await _set_fluxo_async(conversa_id, {
                 **fluxo,
                 "etapa": "aguardando_retorno_selecao",
+                "link_formulario_exp": _exp_link_formulario(),
             })
         else:
             # S-WM-20 Task 5: nem 1 nem 2 — antes só repetia o pedido para sempre.
@@ -5620,21 +5783,22 @@ async def _processar_mensagem_empregabilidade_locked(
     """
     fluxo = await _get_fluxo_async(conversa_id)
 
-    # S-EMP-AUD-033: conversa "esquecida" há mais de 24h reseta ANTES de rotear — evita o BUG-04
-    # da auditoria de 27/08 (conversa dormente há 9 dias escalada pra atendente na 1ª mensagem
-    # de retorno, contador de falha "velho" contando como se fosse da sessão atual). Só roda
-    # quando há etapa salva — conversa nova não tem o que resetar.
-    from datetime import datetime, timedelta, timezone
+    # S-EMP-AUD-033 / S-ATD-02: conversa parada há mais de 24h reseta ANTES de rotear, em
+    # qualquer etapa não protegida (ver `_limiar_inatividade_horas`). Só roda quando há etapa
+    # salva — conversa nova ou encerrada não tem o que resetar. O estado só é regravado quando o
+    # reset acontece de fato: regravar o fluxo lido apagaria marcadores que o portal grava em
+    # paralelo (ex.: `vaga_criada_id`, usado pelo aviso proativo).
     etapa_salva = fluxo.get("etapa", "")
-    if etapa_salva in _ETAPAS_EXPIRAM_POR_INATIVIDADE:
+    retornou_por_inatividade = False
+    if etapa_salva and _limiar_inatividade_horas(fluxo, etapa_salva) is not None:
         ultima_interacao = await _obter_ultima_interacao_anterior(conversa_id)
-        if ultima_interacao is not None:
-            if ultima_interacao.tzinfo is None:
-                ultima_interacao = ultima_interacao.replace(tzinfo=timezone.utc)
-            agora = datetime.now(timezone.utc)
-            if (agora - ultima_interacao) > timedelta(hours=_LIMIAR_INATIVIDADE_HORAS):
-                fluxo = _resetar_fluxo_por_inatividade(fluxo, etapa_salva)
-                await _set_fluxo_async(conversa_id, fluxo)
+        if _inatividade_venceu(fluxo, etapa_salva, ultima_interacao):
+            logger.info(
+                "[inatividade] etapa %s expirou — conversa=%s volta ao menu", etapa_salva, conversa_id,
+            )
+            fluxo = _resetar_fluxo_por_inatividade(fluxo)
+            await _set_fluxo_async(conversa_id, fluxo)
+            retornou_por_inatividade = True
 
     # S-EMP-FSL-08: rede de segurança do rollback — as etapas de coleta no chat (FSL-03/04/06/07)
     # não re-checam o flag sozinhas, só o ponto de entrada (`_finalizar_candidatura_self`) checa.
@@ -5708,6 +5872,33 @@ async def _processar_mensagem_empregabilidade_locked(
             mensagem_sucesso="Sua solicitação foi registrada. Em breve você será atendido por nossa equipe.",
         )
         return
+
+    # S-ATD-02 (AC6 a AC8): primeira mensagem depois do reset por inatividade. Fica depois dos
+    # pedidos de atendente (dúvida pendente e palavra-chave), para quem volta pedindo uma pessoa
+    # ser transferido, e antes do convite de entrevista e do bypass de "menu", que apagariam o
+    # vínculo da empresa. A mensagem nunca recebe a pergunta da etapa antiga.
+    if retornou_por_inatividade:
+        if fluxo.get("empresa_id"):
+            empresa_nome = fluxo.get("empresa_nome_exibicao") or fluxo.get("empresa_nome") or ""
+            saudacao_empresa = (
+                f"Que bom ter você de volta, *{empresa_nome}*! 👋" if empresa_nome
+                else "Que bom ter você de volta! 👋"
+            )
+            await _enviar(
+                instance_name, token, phone,
+                f"{saudacao_empresa}\n\nO que deseja fazer?\n\n{_MENU_ACOES_EMPRESA}",
+                conversa_id=conversa_id, lead_id=lead_id,
+            )
+            return
+        if _eh_saudacao(texto):
+            # Mesma abertura do menu na 1ª interação (`_rotear_por_intencao`, ramo ambíguo).
+            await _mostrar_menu_opcoes(
+                instance_name, token, phone, conversa_id, lead_id,
+                "Olá! Para eu te ajudar melhor, escolha uma das opções:",
+            )
+            return
+        # Qualquer outro texto segue para o roteamento normal: com `menu_inicial` e sem `perfil`,
+        # cai em `_processar_menu_inicial` (atalho de número, palavra-chave e classificador).
 
     # SQS-40 Task 3.4: Interceptar respostas ao convite de entrevista
     texto_norm = texto.strip()
