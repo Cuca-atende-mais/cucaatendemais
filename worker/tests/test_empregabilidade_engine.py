@@ -835,7 +835,8 @@ class TestS_EMP_AUD_025CopyMenuPrincipal:
         assert texto_enviado == (
             "Sem problema! 😊 Vamos recomeçar.\n\nComo posso te ajudar?\n\n" + self._COPY_FINAL
         )
-        assert estado == {}
+        # S-ATD-03 (AC7): depois do menu, a conversa espera a opção.
+        assert estado == {"etapa": "menu_inicial"}
 
     @pytest.mark.asyncio
     async def test_opcoes_1_2_3_continuam_chamando_o_mesmo_handler(self, monkeypatch):
@@ -1082,14 +1083,16 @@ class TestEscapeHatchAguardandoCnpj:
 
         texto_enviado = mock_enviar.call_args.args[3]
         assert "1️⃣" in texto_enviado
-        assert estado == {}
+        # S-ATD-03 (AC7): depois do menu, a conversa espera a opção (antes gravava `{}`).
+        assert estado == {"etapa": "menu_inicial"}
 
     @pytest.mark.asyncio
     async def test_frase_nao_empresa_nao_trava_mais_em_menu_inicial(self, monkeypatch):
-        """Regressão da mesma classe já corrigida em _rotear_por_intencao: o
-        escape de 'não sou empresa' aqui também setava etapa='menu_inicial'
-        (match exato, sem entender frase livre) — travava a conversa. Corrigido
-        para não definir nenhum fluxo."""
+        """Regressão S-WM-20: `menu_inicial` antigo era match exato e travava frase livre,
+        reexibindo o mesmo menu para sempre. S-ATD-03 (AC7) volta a gravar `menu_inicial`
+        depois do escape 'não sou empresa', então o teste agora prova em 2 passos que a trava
+        não volta: (1) o escape deixa a conversa esperando a opção; (2) uma frase livre na
+        mensagem seguinte chega ao classificador e é roteada, sem repetir o menu."""
         estado, fake_get, fake_set = _fluxo_mock("aguardando_cnpj", {"perfil": "empresa"})
         monkeypatch.setattr(emp, "_get_fluxo", fake_get)
         monkeypatch.setattr(emp, "_set_fluxo", fake_set)
@@ -1099,9 +1102,23 @@ class TestEscapeHatchAguardandoCnpj:
         await emp._processar_empresa(
             "não sou empresa", "558599990000", "PHONE_ID", "token", "lead-1", "conv-1", "Barra",
         )
+        assert estado == {"etapa": "menu_inicial"}
 
-        assert estado.get("etapa") != "menu_inicial"
-        assert estado == {}
+        import intencao_detector
+        monkeypatch.setattr(intencao_detector, "_chamar_gpt_contextual", _mock_gpt(intencao="candidato_vaga"))
+        monkeypatch.setattr(emp, "_ultima_mensagem_bot_async", AsyncMock(return_value=""))
+        mock_rotear = AsyncMock(return_value=None)
+        monkeypatch.setattr(emp, "_rotear_por_intencao", mock_rotear)
+        envios_antes = mock_enviar.call_count
+
+        await emp._processar_menu_inicial(
+            "na verdade quero procurar um emprego de vendedor", "558599990000", "PHONE_ID", "token",
+            "lead-1", "conv-1", "Barra",
+        )
+
+        mock_rotear.assert_awaited_once()
+        assert mock_rotear.call_args.args[0]["intencao"] == "candidato_vaga"
+        assert mock_enviar.call_count == envios_antes  # não reexibiu o menu
 
 
 class TestEscapeHatchMenuEmpresaAcoes:
@@ -3581,7 +3598,9 @@ class TestS_EMP_AUD_023Passo2FluxoReal:
 
         await emp._processar_publico("voltar", "558599990000", "PHONE_ID", "token", "lead-1", "conv-1", "Barra")
 
-        assert estado["etapa"] == "inicio"
+        # S-ATD-03 (AC7): voltar até o início mostra o menu e espera a opção, sem `perfil`.
+        assert estado["etapa"] == "menu_inicial"
+        assert "perfil" not in estado
 
     @pytest.mark.asyncio
     async def test_exclusao_por_ocorrencia_nao_esconde_outros_cargos_da_mesma_selecao(self, monkeypatch, _isola_enviar):
@@ -5057,7 +5076,7 @@ class TestVoltarNavegacaoAud021:
     @pytest.mark.parametrize(
         ("etapa", "etapa_esperada", "texto_esperado"),
         [
-            ("listou_categorias", "inicio", "Empresa"),
+            ("listou_categorias", "menu_inicial", "Empresa"),  # S-ATD-03 (AC7)
             ("listou_vagas", "listou_categorias", "Escolha uma categoria"),
             ("listando_cargos_selecao", "listou_vagas", "Vagas disponíveis"),
             ("aguardando_escolha_unidade", "listou_vagas", "Vagas disponíveis"),
@@ -9084,3 +9103,306 @@ class TestConfirmacaoPendenteProtegeDoResetAtd02:
     def test_marcador_de_outra_etapa_nao_protege(self):
         fluxo = {"perfil": "empresa", "etapa": "menu_empresa_acoes", "empresa_id": "emp-1", "vaga_criada_id": "v1"}
         assert emp._inatividade_venceu(fluxo, "menu_empresa_acoes", self._ha(25)) is True
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# S-ATD-03 — "menu" com variações, sem apagar a empresa, e todo menu espera a opção
+# ─────────────────────────────────────────────────────────────────────────────
+
+_VARIACOES_MENU_ATD03 = (
+    "menu", "Menu", "MENU!", "meni", "menuu", "Menu principal", "voltar ao menu", "Voltar pro menu",
+    "volta pro menu", "volta ao menu.", "ir pro menu", "ir para o menu", "menú",
+)
+_MARCA_MENU_GERAL = "1️⃣ *Sou Empresa*"
+_EMPRESA_ATD03 = {
+    "perfil": "empresa",
+    "empresa_id": "emp-1",
+    "empresa_nome": "ACME LTDA",
+    "empresa_nome_exibicao": "Acme",
+    "cnpj": "12345678000199",
+}
+
+
+def _textos_enviados_atd03(mock_enviar) -> list[str]:
+    return [c.args[3] for c in mock_enviar.call_args_list]
+
+
+def _prep_entrada_atd03(monkeypatch, etapa, extra=None, *, metadata=None, convites=None, gpt_proibido=True):
+    """Prepara uma chamada a `processar_mensagem_empregabilidade` com fluxo em dict, Supabase
+    falso (convites de entrevista e metadata da conversa) e, por padrão, o classificador proibido
+    — o comando "menu" e a resposta numérica ao menu nunca devem chegar ao modelo."""
+    estado, fake_get, fake_set = _fluxo_mock(etapa, extra)
+    monkeypatch.setattr(emp, "_get_fluxo", fake_get)
+    monkeypatch.setattr(emp, "_set_fluxo", fake_set)
+    mock_sb = MagicMock()
+    sel = mock_sb.table.return_value.select.return_value
+    sel.eq.return_value.eq.return_value.execute.return_value.data = list(convites or [])
+    sel.eq.return_value.single.return_value.execute.return_value.data = {"metadata": dict(metadata or {})}
+    monkeypatch.setattr(emp, "supabase", mock_sb)
+    monkeypatch.setattr(emp, "_ultima_mensagem_bot_async", AsyncMock(return_value=""))
+    if gpt_proibido:
+        import intencao_detector
+
+        async def _gpt_proibido(*args, **kwargs):
+            raise AssertionError("classificador não deveria ser chamado")
+
+        monkeypatch.setattr(intencao_detector, "_chamar_gpt_contextual", _gpt_proibido)
+    return estado, mock_sb
+
+
+async def _entrada_atd03(texto):
+    await emp.processar_mensagem_empregabilidade(
+        texto, "558599990000", "PHONE_ID", "token", "lead-1", "conv-1", "Barra",
+    )
+
+
+class TestComandoMenuAtd03:
+
+    @pytest.mark.parametrize("texto", _VARIACOES_MENU_ATD03)
+    def test_variacoes_reconhecidas_sem_numero(self, texto):
+        assert emp._comando_menu(texto) == (True, None)
+
+    @pytest.mark.parametrize(
+        ("texto", "opcao"),
+        [("menu 3", "3"), ("Menu 1", "1"), ("menu3", "3"), ("voltar ao menu 2", "2"), ("menu, 5", "5"), ("menu 9", "9")],
+    )
+    def test_numero_de_opcao_junto(self, texto, opcao):
+        assert emp._comando_menu(texto) == (True, opcao)
+
+    @pytest.mark.parametrize(
+        "texto",
+        [
+            "trabalhei montando o menu do restaurante",  # AC2: mais de 4 palavras
+            "ir para o menu 3",                          # 5 palavras: fora do limite do AC2
+            "menu do restaurante",
+            "cardapio",
+            "menu 123",
+            "",
+            "   ",
+            "quero voltar",
+        ],
+    )
+    def test_nao_captura_texto_livre(self, texto):
+        assert emp._comando_menu(texto) == (False, None)
+
+
+class TestBypassMenuAtd03:
+
+    _ETAPAS_PUBLICAS = {
+        "oferecendo_atendente_humano": {"perfil": "publico", "historico_vagas_aplicadas": ["v-1"]},
+        "confirmando_troca_rota": {
+            "_troca_rota_pendente": {"intencao": "candidato_vaga", "quer_sair": False,
+                                     "mudou_de_assunto": True, "nome": None},
+            "_troca_rota_unidade_cuca": "Barra",
+        },
+        "coletando_nome_candidato": {"perfil": "publico", "nome_candidato_prefill": "Fulano"},
+    }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("etapa", list(_ETAPAS_PUBLICAS))
+    @pytest.mark.parametrize("texto", _VARIACOES_MENU_ATD03)
+    async def test_ac9_variacoes_em_etapas_publicas_abrem_menu_geral(self, texto, etapa, monkeypatch, _isola_enviar):
+        extra = self._ETAPAS_PUBLICAS[etapa]
+        estado, _ = _prep_entrada_atd03(monkeypatch, etapa, extra)
+
+        await _entrada_atd03(texto)
+
+        textos = _textos_enviados_atd03(_isola_enviar)
+        assert len(textos) == 1 and _MARCA_MENU_GERAL in textos[0]
+        esperado = {"etapa": "menu_inicial"}
+        for campo in ("historico_vagas_aplicadas", "nome_candidato_prefill"):
+            if campo in extra:
+                esperado[campo] = extra[campo]
+        assert estado == esperado
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("texto", _VARIACOES_MENU_ATD03)
+    async def test_ac9_ac11_empresa_em_selecionando_vaga_edicao_mantem_vinculo(self, texto, monkeypatch, _isola_enviar):
+        estado, _ = _prep_entrada_atd03(
+            monkeypatch, "selecionando_vaga_edicao", {**_EMPRESA_ATD03, "mapa_vagas_acao": {"1": "v1"}},
+        )
+
+        await _entrada_atd03(texto)
+
+        textos = _textos_enviados_atd03(_isola_enviar)
+        assert len(textos) == 1 and emp._MENU_ACOES_EMPRESA in textos[0]
+        assert _MARCA_MENU_GERAL not in textos[0]
+        assert estado == {**_EMPRESA_ATD03, "etapa": "menu_empresa_acoes"}
+
+    @pytest.mark.asyncio
+    async def test_ac11_empresa_em_menu_inicial_sem_perfil_mas_com_empresa_id(self, monkeypatch, _isola_enviar):
+        """Vínculo em qualquer etapa (ex.: empresa que caiu no menu geral) leva ao menu dela."""
+        vinculo = {k: v for k, v in _EMPRESA_ATD03.items() if k != "perfil"}
+        estado, _ = _prep_entrada_atd03(monkeypatch, "coletando_email_responsavel", vinculo)
+
+        await _entrada_atd03("menu")
+
+        assert estado == {**_EMPRESA_ATD03, "etapa": "menu_empresa_acoes"}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("etapa", "extra", "handler"),
+        [
+            ("coletando_nome_candidato", {"perfil": "publico"}, "_processar_publico"),
+            ("coletando_email_responsavel", dict(_EMPRESA_ATD03), "_processar_empresa"),
+        ],
+    )
+    async def test_ac10_mensagem_longa_com_menu_nao_e_capturada(self, etapa, extra, handler, monkeypatch, _isola_enviar):
+        estado, _ = _prep_entrada_atd03(monkeypatch, etapa, extra)
+        mock_handler = AsyncMock(return_value=None)
+        monkeypatch.setattr(emp, handler, mock_handler)
+        texto = "trabalhei montando o menu do restaurante por dois anos"
+
+        await _entrada_atd03(texto)
+
+        mock_handler.assert_awaited_once()
+        assert mock_handler.call_args.args[0] == texto
+        assert estado["etapa"] == etapa
+        assert _isola_enviar.call_count == 0
+
+    @pytest.mark.asyncio
+    async def test_ac12_menu_3_publico_abre_vagas_direto(self, monkeypatch, _isola_enviar):
+        estado, _ = _prep_entrada_atd03(
+            monkeypatch, "oferecendo_atendente_humano",
+            {"perfil": "publico", "historico_vagas_aplicadas": ["v-1"], "nome_candidato_prefill": "Fulano"},
+        )
+        mock_publico = AsyncMock(return_value=None)
+        monkeypatch.setattr(emp, "_processar_publico", mock_publico)
+
+        await _entrada_atd03("menu 3")
+
+        mock_publico.assert_awaited_once()
+        assert estado == {
+            "perfil": "publico", "etapa": "inicio",
+            "historico_vagas_aplicadas": ["v-1"], "nome_candidato_prefill": "Fulano",
+        }
+        assert _isola_enviar.call_count == 0  # sem mandar o menu antes
+
+    @pytest.mark.asyncio
+    async def test_ac12_menu_3_empresa_abre_edicao_de_vaga(self, monkeypatch, _isola_enviar):
+        estado, _ = _prep_entrada_atd03(monkeypatch, "coletando_email_responsavel", dict(_EMPRESA_ATD03))
+        mock_listar = AsyncMock(return_value=None)
+        monkeypatch.setattr(emp, "_listar_vagas_para_acao", mock_listar)
+
+        await _entrada_atd03("menu 3")
+
+        mock_listar.assert_awaited_once()
+        assert mock_listar.call_args.args[0] == "emp-1"
+        assert mock_listar.call_args.args[4] == "edicao"
+        assert estado["etapa"] == "selecionando_vaga_edicao"
+        assert estado["empresa_id"] == "emp-1"
+        assert estado["perfil"] == "empresa"
+
+    @pytest.mark.asyncio
+    async def test_ac6_menu_com_numero_fora_das_opcoes_so_mostra_o_menu(self, monkeypatch, _isola_enviar):
+        estado, _ = _prep_entrada_atd03(monkeypatch, "coletando_nome_candidato", {"perfil": "publico"})
+
+        await _entrada_atd03("menu 9")
+
+        textos = _textos_enviados_atd03(_isola_enviar)
+        assert len(textos) == 1 and _MARCA_MENU_GERAL in textos[0]
+        assert estado == {"etapa": "menu_inicial"}
+
+    @pytest.mark.asyncio
+    async def test_ac6_empresa_menu_5_so_mostra_o_menu_da_empresa(self, monkeypatch, _isola_enviar):
+        estado, _ = _prep_entrada_atd03(monkeypatch, "coletando_email_responsavel", dict(_EMPRESA_ATD03))
+
+        await _entrada_atd03("menu 5")
+
+        textos = _textos_enviados_atd03(_isola_enviar)
+        assert len(textos) == 1 and emp._MENU_ACOES_EMPRESA in textos[0]
+        assert estado == {**_EMPRESA_ATD03, "etapa": "menu_empresa_acoes"}
+
+    @pytest.mark.asyncio
+    async def test_ac3_menu_passa_na_frente_da_duvida_pendente_sem_apagar_a_marca(self, monkeypatch, _isola_enviar):
+        estado, mock_sb = _prep_entrada_atd03(
+            monkeypatch, "coletando_nome_candidato", {"perfil": "publico"},
+            metadata={"ultima_intencao": "duvida"},
+        )
+        mock_transbordo = AsyncMock(return_value=None)
+        monkeypatch.setattr(emp, "_acionar_transbordo_empregabilidade", mock_transbordo)
+
+        await _entrada_atd03("menu")
+
+        mock_transbordo.assert_not_awaited()
+        assert _MARCA_MENU_GERAL in _textos_enviados_atd03(_isola_enviar)[0]
+        assert estado == {"etapa": "menu_inicial"}
+        # A marca de dúvida não é tocada pelo bypass (continua salva para a mensagem seguinte).
+        mock_sb.table.return_value.update.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_ac3_menu_passa_na_frente_do_convite_de_entrevista(self, monkeypatch, _isola_enviar):
+        estado, mock_sb = _prep_entrada_atd03(
+            monkeypatch, "coletando_nome_candidato", {"perfil": "publico"},
+            convites=[{"id": "cand-1", "nome": "Fulano"}],
+        )
+
+        await _entrada_atd03("menu")
+
+        assert _MARCA_MENU_GERAL in _textos_enviados_atd03(_isola_enviar)[0]
+        assert estado == {"etapa": "menu_inicial"}
+        mock_sb.table.return_value.update.assert_not_called()  # convite não foi respondido
+
+    @pytest.mark.asyncio
+    async def test_ac3_menu_passa_na_frente_do_aviso_fora_do_horario(self, monkeypatch, _isola_enviar):
+        estado, _ = _prep_entrada_atd03(monkeypatch, "fora_horario_aguardando_assunto", {"perfil": "publico"})
+
+        await _entrada_atd03("voltar ao menu")
+
+        assert _MARCA_MENU_GERAL in _textos_enviados_atd03(_isola_enviar)[0]
+        assert estado == {"etapa": "menu_inicial"}
+
+
+class TestMenusEsperamOpcaoAtd03:
+    """AC7 / AC13: depois de cada um dos 3 menus que antes gravavam outro estado, responder "3"
+    passa pelo dispatcher, chega a `_processar_menu_inicial` e abre a opção 3 — sem "Não entendi"
+    e sem chamar o classificador."""
+
+    async def _responder_3_e_conferir(self, monkeypatch, estado, mock_enviar):
+        mock_publico = AsyncMock(return_value=None)
+        monkeypatch.setattr(emp, "_processar_publico", mock_publico)
+        envios_antes = mock_enviar.call_count
+
+        await _entrada_atd03("3")
+
+        mock_publico.assert_awaited_once()
+        assert estado["perfil"] == "publico" and estado["etapa"] == "inicio"
+        novos = _textos_enviados_atd03(mock_enviar)[envios_antes:]
+        assert not any("não entendi" in t.lower() for t in novos)
+
+    @pytest.mark.asyncio
+    async def test_troca_de_rota_nao_confirmada(self, monkeypatch, _isola_enviar):
+        estado, _ = _prep_entrada_atd03(monkeypatch, "confirmando_troca_rota", {
+            "_troca_rota_pendente": {"intencao": "candidato_vaga", "quer_sair": False,
+                                     "mudou_de_assunto": True, "nome": None},
+            "_troca_rota_unidade_cuca": "Barra",
+        })
+
+        await _entrada_atd03("não, deixa quieto")
+        assert estado == {"etapa": "menu_inicial"}
+
+        await self._responder_3_e_conferir(monkeypatch, estado, _isola_enviar)
+
+    @pytest.mark.asyncio
+    async def test_vamos_recomecar_no_cnpj(self, monkeypatch, _isola_enviar):
+        estado, _ = _prep_entrada_atd03(monkeypatch, "aguardando_cnpj", {"perfil": "empresa"})
+
+        await _entrada_atd03("não sou empresa")
+        assert estado == {"etapa": "menu_inicial"}
+        assert "Vamos recomeçar" in _textos_enviados_atd03(_isola_enviar)[-1]
+
+        await self._responder_3_e_conferir(monkeypatch, estado, _isola_enviar)
+
+    @pytest.mark.asyncio
+    async def test_voltar_ate_o_inicio_preserva_historico_ate_a_lista_de_vagas(self, monkeypatch, _isola_enviar):
+        estado, _ = _prep_entrada_atd03(
+            monkeypatch, "listou_categorias", _nav_fluxo("listou_categorias", {"categoria_escolhida": None}),
+        )
+
+        await _entrada_atd03("voltar")
+        assert estado["etapa"] == "menu_inicial" and "perfil" not in estado
+        assert _MARCA_MENU_GERAL in _textos_enviados_atd03(_isola_enviar)[-1]
+
+        await self._responder_3_e_conferir(monkeypatch, estado, _isola_enviar)
+        assert estado["historico_vagas_aplicadas"] == ["vaga-ja-vista"]
+        assert estado["nome_candidato_prefill"] == "Fulano de Tal"
