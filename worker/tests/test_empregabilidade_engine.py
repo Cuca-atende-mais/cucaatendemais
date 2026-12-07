@@ -5230,89 +5230,242 @@ class TestLinkCandidaturaAindaValidoAud033:
 
 
 class TestResetarFluxoPorInatividadeAud033:
+    """S-ATD-02 (AC6, AC7): o reset não depende mais da etapa — empresa identificada volta ao
+    menu dela sem perder o vínculo; os demais vão para `menu_inicial` sem `perfil`. A proteção
+    das etapas (link válido etc.) agora fica em `_limiar_inatividade_horas`."""
 
-    def test_etapa_de_oferta_atendente_reseta_total_pro_inicio(self):
+    def test_publico_vai_para_menu_inicial_sem_perfil(self):
         fluxo = {
             "perfil": "publico", "etapa": "listou_categorias",
             "falhas_atendente_etapa": 1, "falhas_atendente_nome_etapa": "listou_categorias",
             "mapa_categorias": {"1": {"categoria": "Administrativo"}},
         }
-        novo = emp._resetar_fluxo_por_inatividade(fluxo, "listou_categorias")
-        assert novo == {"perfil": "publico", "etapa": "inicio"}
+        assert emp._resetar_fluxo_por_inatividade(fluxo) == {"etapa": "menu_inicial"}
 
-    def test_aguardando_confirmacao_com_link_ainda_valido_nao_reseta(self, monkeypatch):
+    def test_publico_preserva_historico_e_nome_prefill(self):
+        fluxo = {
+            "perfil": "publico", "etapa": "pos_candidatura",
+            "historico_vagas_aplicadas": ["v1"], "nome_candidato_prefill": "Fulana de Tal",
+            "vaga_selecionada": {"id": "v1"},
+        }
+        assert emp._resetar_fluxo_por_inatividade(fluxo) == {
+            "etapa": "menu_inicial",
+            "historico_vagas_aplicadas": ["v1"],
+            "nome_candidato_prefill": "Fulana de Tal",
+        }
+
+    def test_empresa_mantem_vinculo_e_vai_para_menu_da_empresa(self):
+        fluxo = {
+            "perfil": "empresa", "etapa": "coletando_email_responsavel",
+            "empresa_id": "emp-1", "empresa_nome": "ACME LTDA",
+            "empresa_nome_exibicao": "ACME", "cnpj": "12345678000199",
+            "email_responsavel": "rh@acme.test",
+        }
+        assert emp._resetar_fluxo_por_inatividade(fluxo) == {
+            "perfil": "empresa", "etapa": "menu_empresa_acoes",
+            "empresa_id": "emp-1", "empresa_nome": "ACME LTDA",
+            "empresa_nome_exibicao": "ACME", "cnpj": "12345678000199",
+        }
+
+    def test_empresa_com_vinculo_sem_perfil_ganha_perfil_empresa(self):
+        fluxo = {"etapa": "selecionando_vaga_edicao", "empresa_id": "emp-1", "empresa_nome": "ACME"}
+        novo = emp._resetar_fluxo_por_inatividade(fluxo)
+        assert novo["perfil"] == "empresa"
+        assert novo["etapa"] == "menu_empresa_acoes"
+
+    def test_empresa_no_meio_do_cadastro_sem_empresa_id_vai_para_menu_geral(self):
+        fluxo = {"perfil": "empresa", "etapa": "aguardando_cnpj"}
+        assert emp._resetar_fluxo_por_inatividade(fluxo) == {"etapa": "menu_inicial"}
+
+
+class TestLimiarInatividadeAtd02:
+    """S-ATD-02 (AC1 a AC3, AC10, AC11, AC15): toda etapa expira em 24h, menos as protegidas."""
+
+    @staticmethod
+    def _agora():
+        from datetime import datetime, timezone
+        return datetime.now(timezone.utc)
+
+    def _ha(self, horas: float):
+        from datetime import timedelta
+        return self._agora() - timedelta(hours=horas)
+
+    def test_lista_antiga_nao_existe_mais(self):
+        assert not hasattr(emp, "_ETAPAS_EXPIRAM_POR_INATIVIDADE")
+        assert emp._ETAPAS_PROTEGIDAS_DO_RESET == {
+            "aguardando_confirmacao_candidatura", "aguardando_retorno_vaga",
+            "aguardando_retorno_edicao", "aguardando_retorno_selecao",
+            "confirmando_presenca_telefone",
+        }
+
+    def test_etapa_inventada_expira_depois_de_25h(self):
+        fluxo = {"perfil": "publico", "etapa": "etapa_que_ainda_nao_existe"}
+        assert emp._inatividade_venceu(fluxo, "etapa_que_ainda_nao_existe", self._ha(25)) is True
+
+    def test_menos_de_24h_nao_expira(self):
+        fluxo = {"perfil": "publico", "etapa": "pos_candidatura"}
+        assert emp._inatividade_venceu(fluxo, "pos_candidatura", self._ha(23)) is False
+
+    def test_sem_etapa_nao_expira_nem_sem_historico(self):
+        assert emp._inatividade_venceu({}, "", emp._SEM_INTERACAO_ANTERIOR) is False
+        assert emp._inatividade_venceu({"perfil": "encerrado"}, "", emp._SEM_INTERACAO_ANTERIOR) is False
+
+    def test_sem_interacao_anterior_registrada_conta_como_vencida(self):
+        fluxo = {"perfil": "publico", "etapa": "menu_inicial"}
+        assert emp._inatividade_venceu(fluxo, "menu_inicial", emp._SEM_INTERACAO_ANTERIOR) is True
+
+    def test_consulta_que_falhou_nao_reseta(self):
+        fluxo = {"perfil": "publico", "etapa": "menu_inicial"}
+        assert emp._inatividade_venceu(fluxo, "menu_inicial", None) is False
+
+    def test_presenca_telefone_nunca_expira(self):
+        fluxo = {"perfil": "publico", "etapa": "confirmando_presenca_telefone"}
+        assert emp._limiar_inatividade_horas(fluxo, "confirmando_presenca_telefone") is None
+        assert emp._inatividade_venceu(fluxo, "confirmando_presenca_telefone", self._ha(30 * 24)) is False
+        assert emp._inatividade_venceu(
+            fluxo, "confirmando_presenca_telefone", emp._SEM_INTERACAO_ANTERIOR,
+        ) is False
+
+    def test_presenca_nome_expira(self):
+        fluxo = {"perfil": "publico", "etapa": "confirmando_presenca_nome"}
+        assert emp._inatividade_venceu(fluxo, "confirmando_presenca_nome", self._ha(25)) is True
+
+    def test_retorno_formulario_com_exp_gravado_30h_protegido_49h_expira(self):
+        # Link mandado há 30h: ainda vale (48h).
+        exp_30h = int(time.time()) + (48 - 30) * 3600
+        fluxo = {"perfil": "empresa", "etapa": "aguardando_retorno_vaga", "link_formulario_exp": exp_30h}
+        assert emp._inatividade_venceu(fluxo, "aguardando_retorno_vaga", self._ha(30)) is False
+        # Link mandado há 49h: venceu, e a conversa está parada há 49h.
+        exp_49h = int(time.time()) + (48 - 49) * 3600
+        fluxo["link_formulario_exp"] = exp_49h
+        assert emp._inatividade_venceu(fluxo, "aguardando_retorno_vaga", self._ha(49)) is True
+
+    def test_retorno_formulario_sem_exp_gravado_conta_48h_da_ultima_interacao(self):
+        for etapa in ("aguardando_retorno_vaga", "aguardando_retorno_edicao", "aguardando_retorno_selecao"):
+            fluxo = {"perfil": "empresa", "etapa": etapa}
+            assert emp._inatividade_venceu(fluxo, etapa, self._ha(30)) is False, etapa
+            assert emp._inatividade_venceu(fluxo, etapa, self._ha(49)) is True, etapa
+
+    def test_confirmacao_candidatura_protegida_so_com_link_valido(self, monkeypatch):
         monkeypatch.setattr(emp, "_LINK_SECRET", "segredo-teste")
         monkeypatch.setattr(emp, "PORTAL_URL", "https://portal.test")
-        link = emp._assinar_link_portal(
-            "/empregabilidade/candidatura", {"vaga_id": "v1"}, ttl_horas=48,
-        )
-        fluxo = {
-            "perfil": "publico", "etapa": "aguardando_confirmacao_candidatura",
-            "link_candidatura": link,
-        }
-        novo = emp._resetar_fluxo_por_inatividade(fluxo, "aguardando_confirmacao_candidatura")
-        assert novo == fluxo  # inalterado — link ainda funciona, progresso não é descartado
+        valido = emp._assinar_link_portal("/empregabilidade/candidatura", {"vaga_id": "v1"}, ttl_horas=48)
+        vencido = emp._assinar_link_portal("/empregabilidade/candidatura", {"vaga_id": "v1"}, ttl_horas=-1)
+        etapa = "aguardando_confirmacao_candidatura"
+        assert emp._inatividade_venceu({"etapa": etapa, "link_candidatura": valido}, etapa, self._ha(30)) is False
+        assert emp._inatividade_venceu({"etapa": etapa, "link_candidatura": vencido}, etapa, self._ha(30)) is True
 
-    def test_aguardando_confirmacao_com_link_vencido_reseta_total(self, monkeypatch):
-        monkeypatch.setattr(emp, "_LINK_SECRET", "segredo-teste")
-        monkeypatch.setattr(emp, "PORTAL_URL", "https://portal.test")
-        link = emp._assinar_link_portal(
-            "/empregabilidade/candidatura", {"vaga_id": "v1"}, ttl_horas=-1,
-        )
-        fluxo = {
-            "perfil": "publico", "etapa": "aguardando_confirmacao_candidatura",
-            "link_candidatura": link,
-        }
-        novo = emp._resetar_fluxo_por_inatividade(fluxo, "aguardando_confirmacao_candidatura")
-        assert novo == {"perfil": "publico", "etapa": "inicio"}
+    def test_exp_do_link_formulario_e_48h_a_frente(self):
+        exp = emp._exp_link_formulario()
+        assert abs(exp - (int(time.time()) + 48 * 3600)) <= 2
 
-    def test_etapa_fora_do_escopo_desta_story_nao_e_alterada(self):
-        """Fora das 6 etapas cobertas (5 de oferta + aguardando_confirmacao_candidatura) —
-        fora do escopo desta story (ver maintenance notes do Plano 029)."""
-        fluxo = {"perfil": "publico", "etapa": "coletando_nome_candidato", "nome_temp": "Fulano"}
-        novo = emp._resetar_fluxo_por_inatividade(fluxo, "coletando_nome_candidato")
-        assert novo == fluxo
+
+class TestEhSaudacaoAtd02:
+
+    @pytest.mark.parametrize("texto", [
+        "oi", "Oi!", "oiii", "Olá", "olá!!", "bom dia", "Bom dia!", "boa tarde", "Boa noite",
+        "???", "?", "oi, tudo bem?", "e aí", "Eae", "opa", "oi bom dia",
+    ])
+    def test_saudacoes_curtas(self, texto):
+        assert emp._eh_saudacao(texto) is True
+
+    @pytest.mark.parametrize("texto", [
+        "", "   ", "bom dia, quero ver vagas", "oi quero me candidatar", "1", "3", "menu",
+        "vagas", "👍", "boa noite pessoal da empresa", "quero falar com atendente",
+    ])
+    def test_nao_saudacao(self, texto):
+        assert emp._eh_saudacao(texto) is False
 
 
 class TestObterUltimaInteracaoAnteriorAud033:
 
-    @pytest.mark.asyncio
-    async def test_menos_de_2_mensagens_retorna_none(self, monkeypatch):
+    @staticmethod
+    def _mock_recentes(linhas: list) -> MagicMock:
         mock_mensagens = MagicMock()
         (mock_mensagens.select.return_value.eq.return_value.order.return_value
-         .limit.return_value.execute.return_value.data) = [
-            {"created_at": "2026-08-28 20:00:00+00"},
-        ]
-        monkeypatch.setattr(emp, "supabase", _mock_multi_tabela({"mensagens": mock_mensagens}))
+         .limit.return_value.execute.return_value.data) = linhas
+        return mock_mensagens
 
+    @pytest.mark.asyncio
+    async def test_menos_de_2_mensagens_e_arquivo_indisponivel_retorna_none(self, monkeypatch):
+        """Sem a referência em `mensagens` e com o arquivo sem resposta utilizável: não dá para
+        saber — `None`, que nunca reseta."""
+        monkeypatch.setattr(emp, "supabase", _mock_multi_tabela({
+            "mensagens": self._mock_recentes([{"created_at": "2026-08-28 20:00:00+00", "remetente": "lead"}]),
+        }))
         assert await emp._obter_ultima_interacao_anterior("conv-1") is None
 
     @pytest.mark.asyncio
     async def test_duas_mensagens_retorna_a_penultima_parseada(self, monkeypatch):
-        mock_mensagens = MagicMock()
-        (mock_mensagens.select.return_value.eq.return_value.order.return_value
-         .limit.return_value.execute.return_value.data) = [
-            {"created_at": "2026-08-28 20:02:49.29501+00"},   # mensagem atual (a mais recente)
-            {"created_at": "2026-08-19 13:16:40+00"},         # penúltima — é essa que queremos
-        ]
-        monkeypatch.setattr(emp, "supabase", _mock_multi_tabela({"mensagens": mock_mensagens}))
-
+        monkeypatch.setattr(emp, "supabase", _mock_multi_tabela({"mensagens": self._mock_recentes([
+            {"created_at": "2026-08-28 20:02:49.29501+00", "remetente": "lead"},   # mensagem atual
+            {"created_at": "2026-08-19 13:16:40+00", "remetente": "agente"},       # resposta anterior
+        ])}))
         resultado = await emp._obter_ultima_interacao_anterior("conv-1")
-        assert resultado is not None
         assert (resultado.year, resultado.month, resultado.day) == (2026, 8, 19)
+
+    @pytest.mark.asyncio
+    async def test_rajada_de_mensagens_do_lead_mede_desde_a_ultima_resposta(self, monkeypatch):
+        """"Oi" + "bom dia" mandados juntos: o debounce só despacha o último, e a penúltima linha
+        é o "Oi" de segundos atrás. A referência tem que ser a última resposta do bot."""
+        monkeypatch.setattr(emp, "supabase", _mock_multi_tabela({"mensagens": self._mock_recentes([
+            {"created_at": "2026-12-07 12:00:05+00", "remetente": "lead"},
+            {"created_at": "2026-12-07 12:00:00+00", "remetente": "lead"},
+            {"created_at": "2026-12-04 09:00:00+00", "remetente": "agente"},
+        ])}))
+        resultado = await emp._obter_ultima_interacao_anterior("conv-1")
+        assert (resultado.month, resultado.day) == (12, 4)
+
+    @pytest.mark.asyncio
+    async def test_sem_resposta_em_mensagens_busca_em_mensagens_arquivo(self, monkeypatch):
+        """AC4/AC12: depois de 60 dias só sobra a mensagem atual em `mensagens`; a resposta
+        anterior está no arquivo."""
+        mock_arquivo = MagicMock()
+        cadeia = mock_arquivo.select.return_value.eq.return_value.eq.return_value.neq.return_value
+        cadeia.lt.return_value.order.return_value.limit.return_value.execute.return_value.data = [
+            {"created_at": "2026-10-07 10:00:00+00"},
+        ]
+        monkeypatch.setattr(emp, "supabase", _mock_multi_tabela({
+            "mensagens": self._mock_recentes([{"created_at": "2026-12-07 12:00:00+00", "remetente": "lead"}]),
+            "mensagens_arquivo": mock_arquivo,
+        }))
+        resultado = await emp._obter_ultima_interacao_anterior("conv-1")
+        assert (resultado.month, resultado.day) == (10, 7)
+        mock_arquivo.select.return_value.eq.assert_called_with("conversa_id", "conv-1")
+        cadeia.lt.assert_called_with("created_at", "2026-12-07 12:00:00+00")
+        mock_arquivo.select.return_value.eq.return_value.neq.assert_not_called()
+        mock_arquivo.select.return_value.eq.return_value.eq.assert_called_with("origem", "mensagens")
+
+    @pytest.mark.asyncio
+    async def test_sem_resposta_em_nenhuma_tabela_retorna_marcador(self, monkeypatch):
+        mock_arquivo = MagicMock()
+        cadeia = mock_arquivo.select.return_value.eq.return_value.eq.return_value.neq.return_value
+        cadeia.lt.return_value.order.return_value.limit.return_value.execute.return_value.data = []
+        monkeypatch.setattr(emp, "supabase", _mock_multi_tabela({
+            "mensagens": self._mock_recentes([{"created_at": "2026-12-07 12:00:00+00", "remetente": "lead"}]),
+            "mensagens_arquivo": mock_arquivo,
+        }))
+        assert await emp._obter_ultima_interacao_anterior("conv-1") is emp._SEM_INTERACAO_ANTERIOR
+
+    @pytest.mark.asyncio
+    async def test_erro_na_consulta_retorna_none(self, monkeypatch):
+        mock_mensagens = MagicMock()
+        mock_mensagens.select.side_effect = RuntimeError("PostgREST fora")
+        monkeypatch.setattr(emp, "supabase", _mock_multi_tabela({"mensagens": mock_mensagens}))
+        assert await emp._obter_ultima_interacao_anterior("conv-1") is None
 
 
 def _mock_mensagens_com_intervalo(horas_atras: float) -> MagicMock:
-    """2 linhas: mensagem atual (agora) + anterior, há `horas_atras` — simula o gap real que
-    `_obter_ultima_interacao_anterior` mede."""
+    """2 linhas: mensagem atual do lead (agora) + resposta anterior do bot, há `horas_atras` —
+    simula o gap real que `_obter_ultima_interacao_anterior` mede."""
     from datetime import datetime, timedelta, timezone
     agora = datetime.now(timezone.utc)
     anterior = agora - timedelta(hours=horas_atras)
     mock_mensagens = MagicMock()
     (mock_mensagens.select.return_value.eq.return_value.order.return_value
      .limit.return_value.execute.return_value.data) = [
-        {"created_at": agora.isoformat()},
-        {"created_at": anterior.isoformat()},
+        {"created_at": agora.isoformat(), "remetente": "lead"},
+        {"created_at": anterior.isoformat(), "remetente": "agente"},
     ]
     return mock_mensagens
 
@@ -5331,62 +5484,157 @@ def _mock_candidaturas_sem_convite_pendente() -> MagicMock:
     return mock_candidaturas
 
 
+def _textos_enviados(mock_enviar: AsyncMock) -> list[str]:
+    return [c.args[3] for c in mock_enviar.await_args_list]
+
+
 class TestExpiracaoNoPontoDeEntradaAud033:
-    """Cobre o Item 2 do plano: a checagem em `_processar_mensagem_empregabilidade_locked`,
-    ANTES de rotear pra `_processar_publico` (mockado aqui — a lógica de roteamento em si já
-    tem cobertura própria em outras suítes; o que esta classe prova é que o reset por
-    inatividade acontece, ou não, no lugar certo, antes de qualquer roteamento)."""
+    """A checagem em `_processar_mensagem_empregabilidade_locked`, ANTES de rotear (os
+    roteadores ficam mockados: o que se prova aqui é o reset acontecer, ou não, no lugar certo)."""
+
+    @staticmethod
+    def _preparar(monkeypatch, etapa: str, extra: dict, mensagens: MagicMock, arquivo: MagicMock | None = None):
+        estado, fake_get, fake_set = _fluxo_mock(etapa, extra)
+        chamadas_set = []
+
+        def _set_registrando(conversa_id, novo):
+            chamadas_set.append(dict(novo))
+            fake_set(conversa_id, novo)
+
+        monkeypatch.setattr(emp, "_get_fluxo", fake_get)
+        monkeypatch.setattr(emp, "_set_fluxo", _set_registrando)
+        tabelas = {
+            "mensagens": mensagens,
+            "conversas": _mock_conversas_sem_duvida_pendente(),
+            "candidaturas": _mock_candidaturas_sem_convite_pendente(),
+        }
+        if arquivo is not None:
+            tabelas["mensagens_arquivo"] = arquivo
+        monkeypatch.setattr(emp, "supabase", _mock_multi_tabela(tabelas))
+        roteadores = {}
+        for nome in ("_processar_publico", "_processar_empresa", "_processar_candidato", "_processar_menu_inicial"):
+            roteadores[nome] = AsyncMock()
+            monkeypatch.setattr(emp, nome, roteadores[nome])
+        return estado, chamadas_set, roteadores
 
     @pytest.mark.asyncio
-    async def test_reproducao_caso_real_lorena_etapa_dormente_9_dias_nao_escala(self, monkeypatch):
-        """Reprodução do caso real da auditoria (conversa 211a15bc-0dc2-4b9f-acce-ffcde6e6245b,
-        lead 'Lorena'): 1 falha registrada em listou_categorias há 9 dias, retomada só com
-        'Olá' — antes da S-EMP-AUD-033 isso escalava pra atendente na mesma mensagem (2ª falha
-        na etapa "velha"); com o reset, a conversa recomeça do zero."""
-        estado, fake_get, fake_set = _fluxo_mock("listou_categorias", {
+    async def test_reproducao_caso_real_lorena_etapa_dormente_9_dias_recebe_saudacao_e_menu(
+        self, monkeypatch, _isola_enviar,
+    ):
+        """Caso real da auditoria de 27/08 (conversa 211a15bc-…): 1 falha em listou_categorias há
+        9 dias, retomada com "Olá". S-ATD-02: volta para `menu_inicial` sem `perfil` e recebe
+        saudação + menu, nunca "Não entendi" nem a pergunta da etapa antiga."""
+        estado, _, roteadores = self._preparar(monkeypatch, "listou_categorias", {
             "perfil": "publico",
             "falhas_atendente_nome_etapa": "listou_categorias",
             "falhas_atendente_etapa": 1,
             "mapa_categorias": {"1": {"categoria": "Administrativo", "vagas": []}},
-        })
-        monkeypatch.setattr(emp, "_get_fluxo", fake_get)
-        monkeypatch.setattr(emp, "_set_fluxo", fake_set)
-        monkeypatch.setattr(emp, "supabase", _mock_multi_tabela({
-            "mensagens": _mock_mensagens_com_intervalo(9 * 24),
-            "conversas": _mock_conversas_sem_duvida_pendente(),
-            "candidaturas": _mock_candidaturas_sem_convite_pendente(),
-        }))
-        mock_processar_publico = AsyncMock()
-        monkeypatch.setattr(emp, "_processar_publico", mock_processar_publico)
+        }, _mock_mensagens_com_intervalo(9 * 24))
 
         await emp.processar_mensagem_empregabilidade(
             "Olá", "558599990000", "PHONE_ID", "token", "lead-1", "conv-1", "Barra",
         )
 
-        assert estado["etapa"] == "inicio"
-        assert "falhas_atendente_etapa" not in estado
-        assert "mapa_categorias" not in estado
-        mock_processar_publico.assert_awaited_once()
+        assert estado == {"etapa": "menu_inicial"}
+        textos = _textos_enviados(_isola_enviar)
+        assert len(textos) == 1
+        assert textos[0].startswith("Olá! Para eu te ajudar melhor, escolha uma das opções:")
+        assert "1️⃣ *Sou Empresa*" in textos[0]
+        assert "Não entendi" not in textos[0]
+        for roteador in roteadores.values():
+            roteador.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_publico_que_volta_com_pedido_vai_para_o_menu_inicial(self, monkeypatch, _isola_enviar):
+        estado, _, roteadores = self._preparar(
+            monkeypatch, "pos_candidatura", {"perfil": "publico"}, _mock_mensagens_com_intervalo(25),
+        )
+        await emp.processar_mensagem_empregabilidade(
+            "quero ver vagas", "558599990000", "PHONE_ID", "token", "lead-1", "conv-1", "Barra",
+        )
+        assert estado == {"etapa": "menu_inicial"}
+        roteadores["_processar_menu_inicial"].assert_awaited_once()
+        roteadores["_processar_publico"].assert_not_awaited()
+        _isola_enviar.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_empresa_volta_reconhecida_com_menu_da_empresa(self, monkeypatch, _isola_enviar):
+        estado, _, roteadores = self._preparar(monkeypatch, "coletando_email_responsavel", {
+            "perfil": "empresa", "empresa_id": "emp-1", "empresa_nome": "ACME LTDA",
+            "empresa_nome_exibicao": "ACME", "cnpj": "12345678000199",
+        }, _mock_mensagens_com_intervalo(25))
+
+        await emp.processar_mensagem_empregabilidade(
+            "oi", "558599990000", "PHONE_ID", "token", "lead-1", "conv-1", "Barra",
+        )
+
+        assert estado["empresa_id"] == "emp-1"
+        assert estado["etapa"] == "menu_empresa_acoes"
+        assert estado["perfil"] == "empresa"
+        textos = _textos_enviados(_isola_enviar)
+        assert len(textos) == 1
+        assert textos[0].startswith("Que bom ter você de volta, *ACME*! 👋")
+        assert emp._MENU_ACOES_EMPRESA in textos[0]
+        roteadores["_processar_empresa"].assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_empresa_que_volta_digitando_menu_nao_perde_o_vinculo(self, monkeypatch, _isola_enviar):
+        estado, _, _ = self._preparar(monkeypatch, "menu_empresa_acoes", {
+            "perfil": "empresa", "empresa_id": "emp-1", "empresa_nome": "ACME",
+        }, _mock_mensagens_com_intervalo(30))
+        await emp.processar_mensagem_empregabilidade(
+            "menu", "558599990000", "PHONE_ID", "token", "lead-1", "conv-1", "Barra",
+        )
+        assert estado["empresa_id"] == "emp-1"
+        assert estado["etapa"] == "menu_empresa_acoes"
+
+    @pytest.mark.asyncio
+    async def test_quem_volta_pedindo_atendente_e_transferido(self, monkeypatch, _isola_enviar):
+        estado, _, _ = self._preparar(monkeypatch, "menu_empresa_acoes", {
+            "perfil": "empresa", "empresa_id": "emp-1", "empresa_nome": "ACME",
+        }, _mock_mensagens_com_intervalo(30))
+        mock_transbordo = AsyncMock()
+        monkeypatch.setattr(emp, "_acionar_transbordo_empregabilidade", mock_transbordo)
+        await emp.processar_mensagem_empregabilidade(
+            "quero falar com atendente", "558599990000", "PHONE_ID", "token", "lead-1", "conv-1", "Barra",
+        )
+        mock_transbordo.assert_awaited_once()
+        assert estado["empresa_id"] == "emp-1"
+        _isola_enviar.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_conversa_sem_mensagens_recentes_usa_o_arquivo_e_reseta(self, monkeypatch, _isola_enviar):
+        """AC12: só a mensagem atual em `mensagens`; resposta anterior do bot de 61 dias atrás,
+        em `mensagens_arquivo`."""
+        from datetime import datetime, timedelta, timezone
+        agora = datetime.now(timezone.utc)
+        mock_mensagens = MagicMock()
+        (mock_mensagens.select.return_value.eq.return_value.order.return_value
+         .limit.return_value.execute.return_value.data) = [{"created_at": agora.isoformat(), "remetente": "lead"}]
+        mock_arquivo = MagicMock()
+        cadeia = mock_arquivo.select.return_value.eq.return_value.eq.return_value.neq.return_value
+        cadeia.lt.return_value.order.return_value.limit.return_value.execute.return_value.data = [
+            {"created_at": (agora - timedelta(days=61)).isoformat()},
+        ]
+        estado, _, _ = self._preparar(
+            monkeypatch, "oferecendo_atendente_humano", {"perfil": "publico"}, mock_mensagens, mock_arquivo,
+        )
+        await emp.processar_mensagem_empregabilidade(
+            "bom dia", "558599990000", "PHONE_ID", "token", "lead-1", "conv-1", "Barra",
+        )
+        assert estado == {"etapa": "menu_inicial"}
+        assert "Quer que eu chame" not in " ".join(_textos_enviados(_isola_enviar))
 
     @pytest.mark.asyncio
     async def test_etapa_parada_ha_menos_de_24h_nao_regride_comportamento_atual(self, monkeypatch):
-        """Dentro do limiar: contador e etapa continuam intactos, como hoje — não regredir o
-        caso 'voltou rápido, continua de onde parou'."""
-        estado, fake_get, fake_set = _fluxo_mock("listou_categorias", {
+        """Dentro do limiar: contador e etapa continuam intactos — 'voltou rápido, continua de
+        onde parou'."""
+        estado, chamadas_set, roteadores = self._preparar(monkeypatch, "listou_categorias", {
             "perfil": "publico",
             "falhas_atendente_nome_etapa": "listou_categorias",
             "falhas_atendente_etapa": 1,
             "mapa_categorias": {"1": {"categoria": "Administrativo", "vagas": []}},
-        })
-        monkeypatch.setattr(emp, "_get_fluxo", fake_get)
-        monkeypatch.setattr(emp, "_set_fluxo", fake_set)
-        monkeypatch.setattr(emp, "supabase", _mock_multi_tabela({
-            "mensagens": _mock_mensagens_com_intervalo(1),  # 1h atrás — dentro do limiar de 24h
-            "conversas": _mock_conversas_sem_duvida_pendente(),
-            "candidaturas": _mock_candidaturas_sem_convite_pendente(),
-        }))
-        mock_processar_publico = AsyncMock()
-        monkeypatch.setattr(emp, "_processar_publico", mock_processar_publico)
+        }, _mock_mensagens_com_intervalo(1))
 
         await emp.processar_mensagem_empregabilidade(
             "Olá", "558599990000", "PHONE_ID", "token", "lead-1", "conv-1", "Barra",
@@ -5394,31 +5642,73 @@ class TestExpiracaoNoPontoDeEntradaAud033:
 
         assert estado["etapa"] == "listou_categorias"
         assert estado["falhas_atendente_etapa"] == 1
-        mock_processar_publico.assert_awaited_once()
+        assert chamadas_set == []
+        roteadores["_processar_publico"].assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_etapa_fora_do_escopo_nunca_dispara_a_checagem(self, monkeypatch):
-        """Etapa fora das 6 cobertas (ex. 'coletando_nome_candidato') nem chega a consultar
-        `mensagens` — a checagem só roda pras etapas em `_ETAPAS_EXPIRAM_POR_INATIVIDADE`."""
-        estado, fake_get, fake_set = _fluxo_mock("coletando_nome_candidato", {"perfil": "publico"})
-        monkeypatch.setattr(emp, "_get_fluxo", fake_get)
-        monkeypatch.setattr(emp, "_set_fluxo", fake_set)
+    async def test_etapa_protegida_sem_prazo_nunca_consulta_mensagens(self, monkeypatch):
         mock_mensagens = MagicMock()
-        monkeypatch.setattr(emp, "supabase", _mock_multi_tabela({
-            "mensagens": mock_mensagens,
-            "conversas": _mock_conversas_sem_duvida_pendente(),
-            "candidaturas": _mock_candidaturas_sem_convite_pendente(),
-        }))
-        mock_processar_publico = AsyncMock()
-        monkeypatch.setattr(emp, "_processar_publico", mock_processar_publico)
-
+        estado, chamadas_set, roteadores = self._preparar(
+            monkeypatch, "confirmando_presenca_telefone", {"perfil": "publico"}, mock_mensagens,
+        )
         await emp.processar_mensagem_empregabilidade(
             "Olá", "558599990000", "PHONE_ID", "token", "lead-1", "conv-1", "Barra",
         )
-
         mock_mensagens.select.assert_not_called()
-        mock_processar_publico.assert_awaited_once()
-        assert estado["etapa"] == "coletando_nome_candidato"
+        assert chamadas_set == []
+        assert estado["etapa"] == "confirmando_presenca_telefone"
+        roteadores["_processar_publico"].assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_etapa_protegida_dentro_do_prazo_nao_regrava_o_fluxo(self, monkeypatch):
+        """Regravar o fluxo lido apagaria um `vaga_criada_id` que o portal grave em paralelo."""
+        exp = int(time.time()) + 18 * 3600
+        estado, chamadas_set, roteadores = self._preparar(monkeypatch, "aguardando_retorno_vaga", {
+            "perfil": "empresa", "empresa_id": "emp-1", "link_formulario_exp": exp,
+        }, _mock_mensagens_com_intervalo(30))
+        await emp.processar_mensagem_empregabilidade(
+            "oi", "558599990000", "PHONE_ID", "token", "lead-1", "conv-1", "Barra",
+        )
+        assert chamadas_set == []
+        assert estado["etapa"] == "aguardando_retorno_vaga"
+        roteadores["_processar_empresa"].assert_awaited_once()
+
+    _ETAPAS_TESTADAS = sorted(
+        emp._ETAPAS_EMPRESA | emp._ETAPAS_CANDIDATO | emp._ETAPAS_PUBLICO | {
+            "oferecendo_atendente_humano", "menu_inicial", "confirmando_troca_rota",
+            "confirmando_interesse_vaga", "fora_horario_aguardando_assunto",
+            "etapa_que_ainda_nao_existe",
+        }
+    )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("etapa", _ETAPAS_TESTADAS)
+    async def test_toda_etapa_expira_depois_de_25h_menos_as_protegidas(
+        self, monkeypatch, _isola_enviar, etapa,
+    ):
+        """AC9: voltou depois de 25h. Nas protegidas, a proteção está em vigor (link válido)."""
+        monkeypatch.setattr(emp, "_LINK_SECRET", "segredo-teste")
+        monkeypatch.setattr(emp, "PORTAL_URL", "https://portal.test")
+        extra = {"perfil": "publico"}
+        if etapa == "aguardando_confirmacao_candidatura":
+            extra["link_candidatura"] = emp._assinar_link_portal(
+                "/empregabilidade/candidatura", {"vaga_id": "v1"}, ttl_horas=48,
+            )
+        if etapa in emp._ETAPAS_RETORNO_FORMULARIO:
+            extra = {"perfil": "empresa", "empresa_id": "emp-1", "link_formulario_exp": int(time.time()) + 3600}
+        estado, _, _ = self._preparar(monkeypatch, etapa, extra, _mock_mensagens_com_intervalo(25))
+        monkeypatch.setattr(emp, "_acionar_transbordo_empregabilidade", AsyncMock())
+
+        await emp.processar_mensagem_empregabilidade(
+            "quero ver vagas", "558599990000", "PHONE_ID", "token", "lead-1", "conv-1", "Barra",
+        )
+
+        if etapa in emp._ETAPAS_PROTEGIDAS_DO_RESET:
+            assert estado["etapa"] == etapa
+        elif "empresa_id" in extra:
+            assert estado["etapa"] == "menu_empresa_acoes"
+        else:
+            assert estado == {"etapa": "menu_inicial"}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -7466,17 +7756,21 @@ class TestExpiracaoAlcancaEtapaForaHorario:
     """Item C do impact analysis — lead que recebe o aviso e nunca responde não fica
     preso: a etapa nova entra na expiração por inatividade da S-EMP-AUD-033."""
 
-    def test_etapa_esta_na_lista_de_expiracao(self):
-        assert "fora_horario_aguardando_assunto" in emp._ETAPAS_EXPIRAM_POR_INATIVIDADE
+    def test_etapa_nao_e_protegida_e_expira_em_24h(self):
+        """S-ATD-02: a lista de etapas que expiram deixou de existir — toda etapa não protegida
+        expira, inclusive esta."""
+        assert "fora_horario_aguardando_assunto" not in emp._ETAPAS_PROTEGIDAS_DO_RESET
+        assert emp._limiar_inatividade_horas(
+            {"etapa": "fora_horario_aguardando_assunto"}, "fora_horario_aguardando_assunto",
+        ) == emp._LIMIAR_INATIVIDADE_HORAS
 
-    def test_reset_por_inatividade_volta_pro_inicio(self):
+    def test_reset_por_inatividade_volta_pro_menu(self):
         fluxo = {
             "perfil": "publico",
             "etapa": "fora_horario_aguardando_assunto",
             "_fora_horario_contexto": {"etapa_anterior": "listou_categorias", "fluxo_anterior": {}},
         }
-        resultado = emp._resetar_fluxo_por_inatividade(fluxo, "fora_horario_aguardando_assunto")
-        assert resultado == {"perfil": "publico", "etapa": "inicio"}
+        assert emp._resetar_fluxo_por_inatividade(fluxo) == {"etapa": "menu_inicial"}
 
 
 class TestVagaCriadaNotificaForaDoHorario:
@@ -8714,3 +9008,79 @@ class TestEmpGes12VagaCriadaNaHora:
         fonte = inspect.getsource(emp._processar_empresa)
         assert "_texto_confirmacao_vaga_criada" not in fonte
         assert "Guarde esse número para acompanhar as candidaturas" in fonte
+
+
+class TestLinkFormularioExpGravadoAtd02:
+    """S-ATD-02 (AC2): as 3 etapas `aguardando_retorno_*` gravam o vencimento do link (48h) no
+    fluxo, para a proteção do reset valer enquanto o formulário ainda pode ser preenchido."""
+
+    @staticmethod
+    def _exp_esperado_ok(valor) -> bool:
+        return isinstance(valor, int) and abs(valor - (int(time.time()) + 48 * 3600)) <= 5
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("resposta,etapa_esperada", [
+        ("1", "aguardando_retorno_vaga"),
+        ("2", "aguardando_retorno_selecao"),
+    ])
+    async def test_escolha_do_tipo_grava_exp(self, monkeypatch, _isola_enviar, resposta, etapa_esperada):
+        estado, fake_get, fake_set = _fluxo_mock("escolhendo_tipo_vaga", {
+            "perfil": "empresa", "empresa_id": "emp-1",
+            "email_responsavel": "rh@acme.test", "telefone_responsavel": "85999990000",
+        })
+        monkeypatch.setattr(emp, "_get_fluxo", fake_get)
+        monkeypatch.setattr(emp, "_set_fluxo", fake_set)
+        await emp._processar_empresa(resposta, "558599990000", "PHONE_ID", "token", "lead-1", "conv-1", "Barra")
+        assert estado["etapa"] == etapa_esperada
+        assert self._exp_esperado_ok(estado.get("link_formulario_exp"))
+
+    @pytest.mark.asyncio
+    async def test_link_de_edicao_grava_exp(self, monkeypatch, _isola_enviar):
+        estado, fake_get, fake_set = _fluxo_mock("selecionando_vaga_edicao", {
+            "perfil": "empresa", "empresa_id": "emp-1",
+        })
+        monkeypatch.setattr(emp, "_get_fluxo", fake_get)
+        monkeypatch.setattr(emp, "_set_fluxo", fake_set)
+        mock_vagas = MagicMock()
+        mock_vagas.select.return_value.eq.return_value.not_.in_.return_value.execute.return_value.data = [
+            {"id": "vaga-2", "titulo": "Certa", "status": "aberta", "numero_vaga": 2},
+        ]
+        monkeypatch.setattr(emp, "supabase", _mock_sb_multi_tabela({"vagas": mock_vagas}))
+        await emp._processar_empresa("2", "558599990000", "PHONE_ID", "token", "lead-1", "conv-1", "Barra")
+        assert estado["etapa"] == "aguardando_retorno_edicao"
+        assert self._exp_esperado_ok(estado.get("link_formulario_exp"))
+
+
+class TestConfirmacaoPendenteProtegeDoResetAtd02:
+    """S-ATD-02 (AC2 + análise de impacto): o portal grava o marcador quando o formulário é
+    preenchido, e o aviso proativo só troca a etapa quando o envio dá certo. Se o envio falhou
+    (ex.: fora da janela de 24h da Meta), o reset não pode apagar o marcador antes de a próxima
+    mensagem entregar a confirmação."""
+
+    @staticmethod
+    def _ha(horas: float):
+        from datetime import datetime, timedelta, timezone
+        return datetime.now(timezone.utc) - timedelta(hours=horas)
+
+    @pytest.mark.parametrize("etapa,marcador", [
+        ("aguardando_retorno_vaga", "vaga_criada_id"),
+        ("aguardando_retorno_selecao", "vaga_criada_id"),
+        ("aguardando_retorno_edicao", "vaga_editada_id"),
+        ("aguardando_confirmacao_candidatura", "candidatura_criada_id"),
+        ("aguardando_confirmacao_candidatura", "curriculo_publico_salvo"),
+    ])
+    def test_marcador_pendente_protege_mesmo_com_link_vencido(self, etapa, marcador):
+        fluxo = {
+            "perfil": "empresa", "etapa": etapa, "empresa_id": "emp-1",
+            "link_formulario_exp": int(time.time()) - 3600, marcador: True if marcador == "curriculo_publico_salvo" else "id-1",
+        }
+        assert emp._inatividade_venceu(fluxo, etapa, self._ha(50)) is False
+
+    def test_sem_marcador_e_link_vencido_expira(self):
+        fluxo = {"perfil": "empresa", "etapa": "aguardando_retorno_vaga", "empresa_id": "emp-1",
+                 "link_formulario_exp": int(time.time()) - 3600}
+        assert emp._inatividade_venceu(fluxo, "aguardando_retorno_vaga", self._ha(50)) is True
+
+    def test_marcador_de_outra_etapa_nao_protege(self):
+        fluxo = {"perfil": "empresa", "etapa": "menu_empresa_acoes", "empresa_id": "emp-1", "vaga_criada_id": "v1"}
+        assert emp._inatividade_venceu(fluxo, "menu_empresa_acoes", self._ha(25)) is True
