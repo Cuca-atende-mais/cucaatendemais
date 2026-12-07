@@ -179,8 +179,17 @@ _MARCADORES_CONFIRMACAO_PENDENTE = {
 _CAMPOS_VINCULO_EMPRESA = ("empresa_id", "empresa_nome", "empresa_nome_exibicao", "cnpj")
 # Campos do lead que sobrevivem ao reset (só aceleram uma próxima candidatura).
 _CAMPOS_PRESERVADOS_RESET_PUBLICO = ("historico_vagas_aplicadas", "nome_candidato_prefill")
+# S-ATD-03 (AC1, AC2): comando "menu" e variações, com número de opção opcional ("menu 3"). Só vale
+# para mensagens de até `_MAX_PALAVRAS_COMANDO_MENU` palavras, para não capturar texto livre que
+# contenha a palavra "menu" (ex.: "trabalhei montando o menu do restaurante"). Aplicada sobre o
+# texto normalizado por `_normalizar_texto_curto`.
+_MAX_PALAVRAS_COMANDO_MENU = 4
+_REGEX_COMANDO_MENU = re.compile(
+    r"^(?:menu|meni|menuu|menu principal|(?:voltar|volta) (?:ao|pro) menu|ir (?:pro|para o) menu)"
+    r"(?: ?(\d{1,2}))?$"
+)
 # Saudação curta isolada ("oi", "bom dia", "???"), sem nenhum pedido junto. Aplicada sobre o texto
-# já normalizado por `_normalizar_texto_saudacao` (minúsculo, sem acento, sem pontuação).
+# já normalizado por `_normalizar_texto_curto` (minúsculo, sem acento, sem pontuação).
 _REGEX_SAUDACAO = re.compile(
     r"^(?:(?:o+i+e*|ola+|opa+|e+ ?a+i+|eae|bo[mn] ?dia+|boa ?tarde|boa ?noite|tudo bem|tudo bom|"
     r"tudo certo|td bem|blz|beleza|hello|hi)(?: |$))+$"
@@ -740,24 +749,49 @@ def _resetar_fluxo_por_inatividade(fluxo: dict) -> dict:
       roteada para `_processar_publico`/`_processar_candidato` antes do menu). Mantém só os dados
       que aceleram uma próxima candidatura."""
     if fluxo.get("empresa_id"):
-        novo = {"perfil": "empresa", "etapa": "menu_empresa_acoes"}
-        for campo in _CAMPOS_VINCULO_EMPRESA:
-            if fluxo.get(campo) is not None:
-                novo[campo] = fluxo[campo]
-        return novo
-    novo = {"etapa": "menu_inicial"}
-    for campo in _CAMPOS_PRESERVADOS_RESET_PUBLICO:
-        if campo in fluxo:
-            novo[campo] = fluxo[campo]
-    return novo
+        return _fluxo_menu_empresa(fluxo)
+    return _fluxo_menu_inicial(fluxo)
 
 
-def _normalizar_texto_saudacao(texto: str) -> str:
+def _normalizar_texto_curto(texto: str) -> str:
     sem_acento = "".join(
         c for c in unicodedata.normalize("NFKD", (texto or "").lower())
         if not unicodedata.combining(c)
     )
     return " ".join(re.sub(r"[^a-z0-9]+", " ", sem_acento).split())
+
+
+def _comando_menu(texto: str) -> tuple[bool, str | None]:
+    """S-ATD-03 (AC1, AC2): diz se a mensagem é o comando "menu" (com variações) e devolve o número
+    de opção que veio junto, se houver ("menu 3" → (True, "3"))."""
+    normalizado = _normalizar_texto_curto(texto)
+    if not normalizado or len(normalizado.split()) > _MAX_PALAVRAS_COMANDO_MENU:
+        return False, None
+    m = _REGEX_COMANDO_MENU.match(normalizado)
+    if not m:
+        return False, None
+    return True, m.group(1)
+
+
+def _fluxo_menu_inicial(fluxo: dict | None = None) -> dict:
+    """Estado de quem acabou de receber o menu geral: espera a opção em `menu_inicial`, SEM
+    `perfil` (com `perfil`, a resposta seria roteada para `_processar_publico`/`_candidato` antes
+    do menu). Mantém só os dados que aceleram uma próxima candidatura."""
+    novo = {"etapa": "menu_inicial"}
+    for campo in _CAMPOS_PRESERVADOS_RESET_PUBLICO:
+        if campo in (fluxo or {}):
+            novo[campo] = fluxo[campo]
+    return novo
+
+
+def _fluxo_menu_empresa(fluxo: dict) -> dict:
+    """Estado da empresa identificada que acabou de receber o menu dela. O vínculo nunca é
+    descartado (`_set_fluxo` substitui o estado inteiro)."""
+    novo = {"perfil": "empresa", "etapa": "menu_empresa_acoes"}
+    for campo in _CAMPOS_VINCULO_EMPRESA:
+        if fluxo.get(campo) is not None:
+            novo[campo] = fluxo[campo]
+    return novo
 
 
 def _eh_saudacao(texto: str) -> bool:
@@ -767,7 +801,7 @@ def _eh_saudacao(texto: str) -> bool:
     bruto = (texto or "").strip()
     if not bruto:
         return False
-    normalizado = _normalizar_texto_saudacao(bruto)
+    normalizado = _normalizar_texto_curto(bruto)
     if not normalizado:
         # Só pontuação: "???" conta como saudação; emoji ou figurinha sozinhos, não.
         return "?" in bruto
@@ -2002,12 +2036,10 @@ async def _voltar_etapa_publico(
 
     if etapa_anterior == "inicio":
         await _mostrar_menu_opcoes(instance_name, token, phone, conversa_id, lead_id)
-        await _set_fluxo_async(conversa_id, {
-            "perfil": "publico",
-            "etapa": "inicio",
-            "historico_vagas_aplicadas": fluxo.get("historico_vagas_aplicadas") or [],
-            "nome_candidato_prefill": fluxo.get("nome_candidato_prefill", ""),
-        })
+        # S-ATD-03 (AC7): depois do menu a conversa espera a opção (`menu_inicial`, sem `perfil`).
+        # Antes gravava `perfil: publico` + `etapa: inicio`, e o "3" respondido ia para a etapa
+        # `inicio` de `_processar_publico` em vez de ser a opção 3 do menu.
+        await _set_fluxo_async(conversa_id, _fluxo_menu_inicial(fluxo))
         return True
 
     if etapa_anterior == "listou_categorias":
@@ -2646,7 +2678,10 @@ async def _processar_empresa(
                 instance_name, token, phone, conversa_id, lead_id,
                 intro="Sem problema! 😊 Vamos recomeçar.\n\nComo posso te ajudar?",
             )
-            await _set_fluxo_async(conversa_id, {})
+            # S-ATD-03 (AC7): espera a opção do menu. A trava antiga de `menu_inicial` (match
+            # exato) não existe mais: `_processar_menu_inicial` cai no classificador quando o
+            # número ou a palavra-chave não bate.
+            await _set_fluxo_async(conversa_id, _fluxo_menu_inicial(fluxo))
             return
 
         cnpj_limpo = re.sub(r"\D", "", texto)
@@ -5819,6 +5854,35 @@ async def _processar_mensagem_empregabilidade_locked(
         fluxo = {"perfil": fluxo.get("perfil"), "etapa": "inicio"}
         await _set_fluxo_async(conversa_id, fluxo)
 
+    # SQS-41 / S-ATD-03: bypass global de "menu", em qualquer etapa. Roda logo depois do reset e do
+    # rollback, antes da dúvida pendente, das palavras-chave de atendente, do convite de entrevista,
+    # do aviso fora do horário e da troca de rota (AC3). A marca de dúvida (`ultima_intencao`) não é
+    # tocada aqui: continua salva e dispara na mensagem seguinte. Empresa identificada recebe o
+    # menu dela e nunca perde o vínculo (AC4). "menu N" abre a opção N direto (AC6).
+    eh_menu, opcao_menu = _comando_menu(texto)
+    if eh_menu:
+        if fluxo.get("empresa_id"):
+            await _set_fluxo_async(conversa_id, _fluxo_menu_empresa(fluxo))
+            if opcao_menu in ("1", "2", "3", "4"):
+                await _processar_empresa(
+                    opcao_menu, phone, instance_name, token, lead_id, conversa_id, unidade_cuca,
+                )
+                return
+            await _enviar(
+                instance_name, token, phone, f"O que deseja fazer?\n\n{_MENU_ACOES_EMPRESA}",
+                conversa_id=conversa_id, lead_id=lead_id,
+            )
+            return
+        await _set_fluxo_async(conversa_id, _fluxo_menu_inicial(fluxo))
+        if opcao_menu in ("1", "2", "3", "4", "5"):
+            await _processar_menu_inicial(
+                opcao_menu, phone, instance_name, token, lead_id, conversa_id, unidade_cuca,
+                midia_url=midia_url,
+            )
+            return
+        await _mostrar_menu_opcoes(instance_name, token, phone, conversa_id, lead_id)
+        return
+
     perfil_atual = fluxo.get("perfil")
     etapa_atual = fluxo.get("etapa", "")
 
@@ -5875,8 +5939,9 @@ async def _processar_mensagem_empregabilidade_locked(
 
     # S-ATD-02 (AC6 a AC8): primeira mensagem depois do reset por inatividade. Fica depois dos
     # pedidos de atendente (dúvida pendente e palavra-chave), para quem volta pedindo uma pessoa
-    # ser transferido, e antes do convite de entrevista e do bypass de "menu", que apagariam o
-    # vínculo da empresa. A mensagem nunca recebe a pergunta da etapa antiga.
+    # ser transferido, e antes do convite de entrevista, que apagaria o vínculo da empresa. Quem
+    # volta digitando "menu" já foi atendido pelo bypass acima (S-ATD-03), que preserva o vínculo.
+    # A mensagem nunca recebe a pergunta da etapa antiga.
     if retornou_por_inatividade:
         if fluxo.get("empresa_id"):
             empresa_nome = fluxo.get("empresa_nome_exibicao") or fluxo.get("empresa_nome") or ""
@@ -6012,19 +6077,11 @@ async def _processar_mensagem_empregabilidade_locked(
             )
             return
         # Não confirmou (ou resposta que não seja um "sim" claro) — não travar
-        # aqui: volta pro menu geral em vez de insistir na mesma pergunta.
+        # aqui: volta pro menu geral em vez de insistir na mesma pergunta. S-ATD-03 (AC7): a
+        # conversa fica esperando a opção do menu (antes gravava `{}` e o número respondido ia
+        # para o detector de intenção como se fosse a 1ª mensagem).
         await _mostrar_menu_opcoes(instance_name, token, phone, conversa_id, lead_id)
-        await _set_fluxo_async(conversa_id, {})
-        return
-
-    # SQS-41 Ação 2.2: Bypass global — "menu" reabre o menu de 4 opções a
-    # qualquer momento. S-WM-20 Task 5 (ajuste 2): antes pulava direto para a
-    # listagem de vagas (`_processar_publico("vagas", ...)`), sem nunca
-    # mostrar as 4 opções — conflitava com a expectativa de "menu" reabrir a
-    # escolha entre as rotas.
-    if texto.strip().lower() == "menu":
-        await _mostrar_menu_opcoes(instance_name, token, phone, conversa_id, lead_id)
-        await _set_fluxo_async(conversa_id, {"etapa": "menu_inicial"})
+        await _set_fluxo_async(conversa_id, _fluxo_menu_inicial(fluxo))
         return
 
     # Rotear pelo perfil salvo OU pela etapa (evita loop quando _set_fluxo não preservou perfil)
@@ -6147,7 +6204,15 @@ async def _processar_menu_inicial(
         await _processar_candidato(texto, phone, instance_name, token, lead_id, conversa_id)
         return
     if t in ("3", "vagas", "vaga", "ver vagas", "vagas abertas", "quero trabalhar", "emprego"):
-        await _set_fluxo_async(conversa_id, {"perfil": "publico", "etapa": "inicio"})
+        # S-ATD-03: mantém `historico_vagas_aplicadas`/`nome_candidato_prefill` que o menu
+        # preservou (ex.: "voltar" até o menu). Antes do AC7, esse caminho ia direto para a etapa
+        # `inicio` com os campos; sem isso, a listagem voltaria a oferecer vaga já aplicada na sessão.
+        fluxo_menu = await _get_fluxo_async(conversa_id)
+        novo_fluxo = {"perfil": "publico", "etapa": "inicio"}
+        for campo in _CAMPOS_PRESERVADOS_RESET_PUBLICO:
+            if (fluxo_menu or {}).get(campo):
+                novo_fluxo[campo] = fluxo_menu[campo]
+        await _set_fluxo_async(conversa_id, novo_fluxo)
         await _processar_publico(texto, phone, instance_name, token, lead_id, conversa_id, unidade_cuca, midia_url=midia_url)
         return
     if t in ("4", "enviar curriculo", "enviar currículo", "deixar curriculo", "deixar currículo",
