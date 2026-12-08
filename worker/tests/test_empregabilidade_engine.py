@@ -4090,19 +4090,20 @@ class TestBloco6PerformanceEParsers:
 
     @pytest.mark.asyncio
     async def test_numero_vaga_ignora_partes_de_cnpj_e_usa_numero_isolado(self, monkeypatch, _isola_enviar):
+        # S-ATD-04: "2" é a posição 2 da lista enviada. Se o "12" do CNPJ fosse lido, não seria
+        # posição válida (2 vagas) e cairia no número de referência 12, a vaga "Errada".
+        vagas = [
+            {"id": "vaga-12", "titulo": "Errada", "status": "aberta", "numero_vaga": 12},
+            {"id": "vaga-2", "titulo": "Certa", "status": "aberta", "numero_vaga": 99},
+        ]
         estado, fake_get, fake_set = _fluxo_mock("selecionando_vaga_edicao", {
             "perfil": "empresa",
             "empresa_id": "emp-1",
+            "vagas_listadas_acao": emp._resumo_vagas_listadas(vagas),
         })
         monkeypatch.setattr(emp, "_get_fluxo", fake_get)
         monkeypatch.setattr(emp, "_set_fluxo", fake_set)
-
-        mock_vagas = MagicMock()
-        mock_vagas.select.return_value.eq.return_value.not_.in_.return_value.execute.return_value.data = [
-            {"id": "vaga-12", "titulo": "Errada", "status": "aberta", "numero_vaga": 12},
-            {"id": "vaga-2", "titulo": "Certa", "status": "aberta", "numero_vaga": 2},
-        ]
-        monkeypatch.setattr(emp, "supabase", _mock_sb_multi_tabela({"vagas": mock_vagas}))
+        monkeypatch.setattr(emp, "supabase", _FakeVagasAtd04([{**v, "empresa_id": "emp-1"} for v in vagas]))
 
         await emp._processar_empresa(
             "meu cnpj é 12.345.678/0001-99, quero editar a vaga 2",
@@ -9055,16 +9056,14 @@ class TestLinkFormularioExpGravadoAtd02:
 
     @pytest.mark.asyncio
     async def test_link_de_edicao_grava_exp(self, monkeypatch, _isola_enviar):
+        vagas = [{"id": "vaga-2", "titulo": "Certa", "status": "aberta", "numero_vaga": 2, "empresa_id": "emp-1"}]
         estado, fake_get, fake_set = _fluxo_mock("selecionando_vaga_edicao", {
             "perfil": "empresa", "empresa_id": "emp-1",
+            "vagas_listadas_acao": emp._resumo_vagas_listadas(vagas),
         })
         monkeypatch.setattr(emp, "_get_fluxo", fake_get)
         monkeypatch.setattr(emp, "_set_fluxo", fake_set)
-        mock_vagas = MagicMock()
-        mock_vagas.select.return_value.eq.return_value.not_.in_.return_value.execute.return_value.data = [
-            {"id": "vaga-2", "titulo": "Certa", "status": "aberta", "numero_vaga": 2},
-        ]
-        monkeypatch.setattr(emp, "supabase", _mock_sb_multi_tabela({"vagas": mock_vagas}))
+        monkeypatch.setattr(emp, "supabase", _FakeVagasAtd04(vagas))
         await emp._processar_empresa("2", "558599990000", "PHONE_ID", "token", "lead-1", "conv-1", "Barra")
         assert estado["etapa"] == "aguardando_retorno_edicao"
         assert self._exp_esperado_ok(estado.get("link_formulario_exp"))
@@ -9289,7 +9288,9 @@ class TestBypassMenuAtd03:
         mock_listar.assert_awaited_once()
         assert mock_listar.call_args.args[0] == "emp-1"
         assert mock_listar.call_args.args[4] == "edicao"
-        assert estado["etapa"] == "selecionando_vaga_edicao"
+        # S-ATD-04 (AC7): a etapa de seleção só é gravada pela listagem (aqui substituída), quando
+        # há vaga. Até lá, a empresa continua no menu dela.
+        assert estado["etapa"] == "menu_empresa_acoes"
         assert estado["empresa_id"] == "emp-1"
         assert estado["perfil"] == "empresa"
 
@@ -9406,3 +9407,588 @@ class TestMenusEsperamOpcaoAtd03:
         await self._responder_3_e_conferir(monkeypatch, estado, _isola_enviar)
         assert estado["historico_vagas_aplicadas"] == ["vaga-ja-vista"]
         assert estado["nome_candidato_prefill"] == "Fulano de Tal"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# S-ATD-04 — empresa edita e cancela vaga pelo WhatsApp sem ficar presa
+# ─────────────────────────────────────────────────────────────────────────────
+
+class _NotVagasAtd04:
+    def __init__(self, consulta):
+        self._consulta = consulta
+
+    def in_(self, coluna, valores):
+        self._consulta.filtros.append(("not_in", coluna, tuple(valores)))
+        return self._consulta
+
+
+class _ConsultaVagasAtd04:
+    """Consulta falsa que APLICA os filtros sobre a lista de vagas, para os testes provarem a
+    regra (status excluídos, ordem e limite) em vez de só a cadeia de chamadas."""
+
+    def __init__(self, fake):
+        self.fake = fake
+        self.filtros = []
+        self.ordem = None
+        self.limite = None
+        self.not_ = _NotVagasAtd04(self)
+
+    def select(self, *_args, **_kwargs):
+        return self
+
+    def eq(self, coluna, valor):
+        self.filtros.append(("eq", coluna, valor))
+        return self
+
+    def order(self, coluna, desc=False):
+        self.ordem = (coluna, desc)
+        return self
+
+    def limit(self, n):
+        self.limite = n
+        return self
+
+    def execute(self):
+        self.fake.consultas.append(self)
+        dados = [dict(v) for v in self.fake.vagas]
+        for tipo, coluna, valor in self.filtros:
+            if tipo == "eq":
+                dados = [v for v in dados if v.get(coluna) == valor]
+            else:
+                dados = [v for v in dados if v.get(coluna) not in valor]
+        if self.ordem:
+            coluna, desc = self.ordem
+            dados.sort(key=lambda v: v.get(coluna) or "", reverse=desc)
+        if self.limite is not None:
+            dados = dados[: self.limite]
+        return MagicMock(data=dados)
+
+
+class _FakeVagasAtd04:
+    def __init__(self, vagas):
+        self.vagas = [dict(v) for v in vagas]
+        self.consultas = []
+
+    def table(self, nome):
+        assert nome == "vagas", f"tabela inesperada: {nome}"
+        return _ConsultaVagasAtd04(self)
+
+
+def _vaga_atd04(n: int, status: str = "aberta", numero: int | None = None, empresa_id: str = "emp-1"):
+    return {
+        "id": f"vaga-{n}",
+        "titulo": f"Vaga {n}",
+        "status": status,
+        "numero_vaga": numero if numero is not None else 100 + n,
+        "empresa_id": empresa_id,
+        "created_at": f"2026-11-{n:02d}T10:00:00+00:00",
+    }
+
+
+_EMPRESA_ATD04 = {
+    "perfil": "empresa",
+    "empresa_id": "emp-1",
+    "empresa_nome": "ACME LTDA",
+    "empresa_nome_exibicao": "Acme",
+    "cnpj": "12345678000199",
+}
+
+
+@pytest.fixture
+def _atd04(monkeypatch, _isola_enviar):
+    """Prepara `_processar_empresa` com fluxo em dict, vagas falsas, transbordo e classificador
+    substituídos (nenhuma chamada paga)."""
+
+    class _Ctx:
+        pass
+
+    ctx = _Ctx()
+    ctx.enviar = _isola_enviar
+    ctx.transbordo = AsyncMock(return_value=True)
+    ctx.escape = AsyncMock(return_value=False)
+    monkeypatch.setattr(emp, "_acionar_transbordo_empregabilidade", ctx.transbordo)
+    monkeypatch.setattr(emp, "_escape_semantico_ou_none", ctx.escape)
+
+    def preparar(etapa, vagas, extra=None):
+        estado, fake_get, fake_set = _fluxo_mock(etapa, {**_EMPRESA_ATD04, **(extra or {})})
+        monkeypatch.setattr(emp, "_get_fluxo", fake_get)
+        monkeypatch.setattr(emp, "_set_fluxo", fake_set)
+        ctx.sb = _FakeVagasAtd04(vagas)
+        monkeypatch.setattr(emp, "supabase", ctx.sb)
+        ctx.estado = estado
+        return estado
+
+    async def responder(texto):
+        await emp._processar_empresa(
+            texto, "558599990000", "PHONE_ID", "token", "lead-1", "conv-1", "Barra",
+        )
+
+    def textos():
+        return [c.args[3] for c in ctx.enviar.call_args_list]
+
+    ctx.preparar = preparar
+    ctx.responder = responder
+    ctx.textos = textos
+    return ctx
+
+
+def _listadas_atd04(vagas):
+    return emp._resumo_vagas_listadas(vagas)
+
+
+class TestRegraUnicaVagasAtd04:
+    """AC1, AC2, AC12, AC13: uma regra só para listar e aceitar, mais recentes primeiro."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("quantidade", [1, 3, 12])
+    async def test_ac12_lista_as_mais_recentes_ate_10(self, _atd04, quantidade):
+        vagas = [_vaga_atd04(n) for n in range(1, quantidade + 1)]
+        _atd04.preparar("menu_empresa_acoes", vagas)
+
+        await _atd04.responder("3")
+
+        esperadas = min(quantidade, 10)
+        listadas = _atd04.estado["vagas_listadas_acao"]
+        assert len(listadas) == esperadas
+        # mais recentes primeiro: a vaga N (created_at maior) é a posição 1
+        assert [v["id"] for v in listadas] == [f"vaga-{n}" for n in range(quantidade, quantidade - esperadas, -1)]
+        assert _atd04.estado["etapa"] == "selecionando_vaga_edicao"
+        assert _atd04.estado["erros_selecao_vaga"] == 0
+        texto = _atd04.textos()[-1]
+        assert f"1. *Vaga {quantidade}* (#{100 + quantidade}) — aberta" in texto
+        assert f"{esperadas}. *Vaga " in texto
+        assert f"{esperadas + 1}. *Vaga " not in texto
+        assert "Responda com o número da posição (ex.: *1*) ou o número da vaga (ex.: *#" in texto
+
+    @pytest.mark.asyncio
+    async def test_ac2_consulta_ordena_por_created_at_desc_com_limite_10(self, _atd04):
+        _atd04.preparar("menu_empresa_acoes", [_vaga_atd04(1)])
+        await _atd04.responder("4")
+        consulta = _atd04.sb.consultas[0]
+        assert consulta.ordem == ("created_at", True)
+        assert consulta.limite == 10
+
+    @pytest.mark.asyncio
+    async def test_ac13_edicao_nao_lista_cancelada_nem_preenchida(self, _atd04):
+        vagas = [_vaga_atd04(1, "aberta"), _vaga_atd04(2, "preenchida"), _vaga_atd04(3, "cancelada"),
+                 _vaga_atd04(4, "pre_cadastro")]
+        _atd04.preparar("menu_empresa_acoes", vagas)
+        await _atd04.responder("3")
+        ids = [v["id"] for v in _atd04.estado["vagas_listadas_acao"]]
+        assert ids == ["vaga-4", "vaga-1"]
+
+    @pytest.mark.asyncio
+    async def test_ac13_cancelamento_lista_preenchida_e_nao_cancelada(self, _atd04):
+        vagas = [_vaga_atd04(1, "aberta"), _vaga_atd04(2, "preenchida"), _vaga_atd04(3, "cancelada")]
+        _atd04.preparar("menu_empresa_acoes", vagas)
+        await _atd04.responder("4")
+        ids = [v["id"] for v in _atd04.estado["vagas_listadas_acao"]]
+        # preenchida aparece, mas depois da aberta (ajuste do QA: preenchidas no fim da lista)
+        assert ids == ["vaga-1", "vaga-2"]
+        assert _atd04.estado["etapa"] == "selecionando_vaga_cancelamento"
+
+    @pytest.mark.asyncio
+    async def test_ac13_ac11_edicao_recusa_numero_de_vaga_preenchida(self, _atd04):
+        vagas = [_vaga_atd04(1, "aberta"), _vaga_atd04(2, "preenchida")]
+        _atd04.preparar("selecionando_vaga_edicao", vagas, {
+            "vagas_listadas_acao": _listadas_atd04([vagas[0]]), "erros_selecao_vaga": 0,
+        })
+
+        await _atd04.responder("#102")
+
+        texto = _atd04.textos()[-1]
+        assert "preenchida e não pode ser editada" not in texto
+        assert texto.startswith("Não encontrei essa vaga na lista.")
+        assert _atd04.estado["etapa"] == "selecionando_vaga_edicao"
+        assert _atd04.estado["erros_selecao_vaga"] == 1
+
+    @pytest.mark.asyncio
+    async def test_ac13_cancelamento_aceita_preenchida(self, _atd04):
+        vagas = [_vaga_atd04(2, "preenchida")]
+        _atd04.preparar("selecionando_vaga_cancelamento", vagas, {
+            "vagas_listadas_acao": _listadas_atd04(vagas), "erros_selecao_vaga": 0,
+        })
+        await _atd04.responder("1")
+        assert _atd04.estado["etapa"] == "confirmando_cancelamento"
+        assert _atd04.estado["vaga_cancelar_id"] == "vaga-2"
+
+    @pytest.mark.asyncio
+    async def test_ac13_cancelamento_recusa_cancelada(self, _atd04):
+        vagas = [_vaga_atd04(1, "aberta"), _vaga_atd04(3, "cancelada")]
+        _atd04.preparar("selecionando_vaga_cancelamento", vagas, {
+            "vagas_listadas_acao": _listadas_atd04([vagas[0]]), "erros_selecao_vaga": 0,
+        })
+        await _atd04.responder("103")
+        assert _atd04.estado["etapa"] == "selecionando_vaga_cancelamento"
+        assert _atd04.estado["erros_selecao_vaga"] == 1
+
+    @pytest.mark.asyncio
+    async def test_ac1_vaga_da_lista_que_mudou_de_status_nao_e_aceita(self, _atd04):
+        """A lista gravada tinha a vaga aberta; no banco ela já foi preenchida. A conferência na
+        escolha usa a mesma regra da lista e recusa."""
+        listada = _vaga_atd04(1, "aberta")
+        _atd04.preparar("selecionando_vaga_edicao", [{**listada, "status": "preenchida"}], {
+            "vagas_listadas_acao": _listadas_atd04([listada]), "erros_selecao_vaga": 0,
+        })
+        await _atd04.responder("1")
+        assert _atd04.estado["etapa"] == "selecionando_vaga_edicao"
+        assert _atd04.estado["erros_selecao_vaga"] == 1
+
+    @pytest.mark.asyncio
+    async def test_ac1_vaga_de_outra_empresa_nao_e_aceita(self, _atd04):
+        listada = _vaga_atd04(1, "aberta", empresa_id="emp-outra")
+        _atd04.preparar("selecionando_vaga_edicao", [listada], {
+            "vagas_listadas_acao": _listadas_atd04([listada]), "erros_selecao_vaga": 0,
+        })
+        await _atd04.responder("1")
+        assert _atd04.estado["etapa"] == "selecionando_vaga_edicao"
+
+
+class TestOrdemListaCancelamentoAtd04:
+    """Ajuste do QA (opção 2): no cancelamento, abertas e pré-cadastro primeiro, preenchidas
+    depois, cada grupo da mais nova para a mais antiga, até 10. A edição não muda."""
+
+    @pytest.mark.asyncio
+    async def test_aberta_antiga_nao_fica_de_fora_por_preenchidas_mais_novas(self, _atd04):
+        vagas = [_vaga_atd04(1, "aberta")] + [_vaga_atd04(n, "preenchida") for n in range(2, 14)]
+        _atd04.preparar("menu_empresa_acoes", vagas)
+
+        await _atd04.responder("4")
+
+        ids = [v["id"] for v in _atd04.estado["vagas_listadas_acao"]]
+        assert len(ids) == 10
+        assert ids[0] == "vaga-1"
+        assert ids[1:] == [f"vaga-{n}" for n in range(13, 4, -1)]
+        texto = _atd04.textos()[-1]
+        assert "1. *Vaga 1* (#101) — aberta" in texto
+        assert "2. *Vaga 13* (#113) — preenchida" in texto
+
+    @pytest.mark.asyncio
+    async def test_grupos_ordenados_da_mais_nova_para_a_mais_antiga(self, _atd04):
+        vagas = [
+            _vaga_atd04(1, "aberta"), _vaga_atd04(2, "preenchida"), _vaga_atd04(3, "pre_cadastro"),
+            _vaga_atd04(4, "preenchida"), _vaga_atd04(5, "aberta"), _vaga_atd04(6, "cancelada"),
+        ]
+        _atd04.preparar("menu_empresa_acoes", vagas)
+
+        await _atd04.responder("4")
+
+        ids = [v["id"] for v in _atd04.estado["vagas_listadas_acao"]]
+        assert ids == ["vaga-5", "vaga-3", "vaga-1", "vaga-4", "vaga-2"]
+        consultas = _atd04.sb.consultas
+        assert len(consultas) == 2
+        assert ("not_in", "status", ("cancelada", "preenchida")) in consultas[0].filtros
+        assert consultas[0].ordem == ("created_at", True) and consultas[0].limite == 10
+        assert ("eq", "status", "preenchida") in consultas[1].filtros
+        assert ("not_in", "status", ("cancelada",)) in consultas[1].filtros
+        assert consultas[1].ordem == ("created_at", True) and consultas[1].limite == 7
+
+    @pytest.mark.asyncio
+    async def test_dez_ativas_nao_busca_preenchidas(self, _atd04):
+        vagas = [_vaga_atd04(n, "aberta") for n in range(1, 11)] + [_vaga_atd04(20, "preenchida")]
+        _atd04.preparar("menu_empresa_acoes", vagas)
+
+        await _atd04.responder("4")
+
+        ids = [v["id"] for v in _atd04.estado["vagas_listadas_acao"]]
+        assert ids == [f"vaga-{n}" for n in range(10, 0, -1)]
+        assert len(_atd04.sb.consultas) == 1
+
+    @pytest.mark.asyncio
+    async def test_preenchida_fora_da_lista_continua_recusada(self, _atd04):
+        """A regra 'só vale a vaga que está na lista' continua: a 11ª vaga (preenchida mais antiga)
+        não aparece e o número dela não é aceito."""
+        vagas = [_vaga_atd04(1, "aberta")] + [_vaga_atd04(n, "preenchida") for n in range(2, 14)]
+        _atd04.preparar("menu_empresa_acoes", vagas)
+        await _atd04.responder("4")
+        assert "vaga-2" not in [v["id"] for v in _atd04.estado["vagas_listadas_acao"]]
+
+        await _atd04.responder("#102")
+
+        assert _atd04.textos()[-1].startswith("Não encontrei essa vaga na lista.")
+        assert _atd04.estado["etapa"] == "selecionando_vaga_cancelamento"
+        assert _atd04.estado["erros_selecao_vaga"] == 1
+
+    @pytest.mark.asyncio
+    async def test_escolher_posicao_1_cancela_a_aberta_antiga(self, _atd04):
+        vagas = [_vaga_atd04(1, "aberta")] + [_vaga_atd04(n, "preenchida") for n in range(2, 14)]
+        _atd04.preparar("menu_empresa_acoes", vagas)
+        await _atd04.responder("4")
+
+        await _atd04.responder("1")
+
+        assert _atd04.estado["etapa"] == "confirmando_cancelamento"
+        assert _atd04.estado["vaga_cancelar_id"] == "vaga-1"
+
+    @pytest.mark.asyncio
+    async def test_edicao_continua_com_uma_consulta_so(self, _atd04):
+        vagas = [_vaga_atd04(1, "aberta"), _vaga_atd04(2, "preenchida"), _vaga_atd04(3, "pre_cadastro")]
+        _atd04.preparar("menu_empresa_acoes", vagas)
+
+        await _atd04.responder("3")
+
+        assert [v["id"] for v in _atd04.estado["vagas_listadas_acao"]] == ["vaga-3", "vaga-1"]
+        consultas = _atd04.sb.consultas
+        assert len(consultas) == 1
+        assert ("not_in", "status", ("cancelada", "preenchida")) in consultas[0].filtros
+        assert consultas[0].ordem == ("created_at", True) and consultas[0].limite == 10
+
+
+class TestSemVagasAtd04:
+    """AC7, AC15: sem vaga, a empresa volta ao menu dela."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("opcao", "aviso"), [
+        ("3", "Você não tem vagas que possam ser editadas agora."),
+        ("4", "Você não tem vagas ativas para cancelar."),
+    ])
+    async def test_ac15_zero_vagas_volta_ao_menu_da_empresa(self, _atd04, opcao, aviso):
+        _atd04.preparar("menu_empresa_acoes", [_vaga_atd04(1, "cancelada")])
+
+        await _atd04.responder(opcao)
+
+        textos = _atd04.textos()
+        assert len(textos) == 1
+        assert textos[0].startswith(aviso)
+        assert emp._MENU_ACOES_EMPRESA in textos[0]
+        assert _atd04.estado == {**_EMPRESA_ATD04, "etapa": "menu_empresa_acoes"}
+
+    @pytest.mark.asyncio
+    async def test_ac15_edicao_so_com_preenchidas_tambem_volta_ao_menu(self, _atd04):
+        _atd04.preparar("menu_empresa_acoes", [_vaga_atd04(1, "preenchida")])
+        await _atd04.responder("3")
+        assert _atd04.estado["etapa"] == "menu_empresa_acoes"
+
+    @pytest.mark.asyncio
+    async def test_fluxo_antigo_sem_lista_gravada_e_sem_vagas_volta_ao_menu(self, _atd04):
+        _atd04.preparar("selecionando_vaga_edicao", [])
+        await _atd04.responder("1")
+        assert _atd04.estado == {**_EMPRESA_ATD04, "etapa": "menu_empresa_acoes"}
+
+
+class TestEscolhaVagaAtd04:
+    """AC4, AC5, AC14: escolha pela posição, pela referência e por extenso."""
+
+    @staticmethod
+    def _tres_vagas():
+        # posição 1 = vaga-3 (#103), 2 = vaga-2 (#102), 3 = vaga-1 (#101)
+        return [_vaga_atd04(3), _vaga_atd04(2), _vaga_atd04(1)]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("resposta", "vaga_id"), [
+        ("1", "vaga-3"), ("2", "vaga-2"), ("1.", "vaga-3"), (" 3 ", "vaga-1"),
+        ("101", "vaga-1"), ("#101", "vaga-1"), ("# 101", "vaga-1"), ("vaga 101", "vaga-1"),
+        ("vaga #102", "vaga-2"), ("a 102?", "vaga-2"),
+        ("um", "vaga-3"), ("primeira", "vaga-3"), ("a segunda", "vaga-2"), ("Terceira", "vaga-1"),
+        ("três", "vaga-1"),
+    ])
+    async def test_ac14_edicao_aceita_posicao_referencia_e_extenso(self, _atd04, resposta, vaga_id):
+        vagas = self._tres_vagas()
+        _atd04.preparar("selecionando_vaga_edicao", vagas, {
+            "vagas_listadas_acao": _listadas_atd04(vagas), "erros_selecao_vaga": 1,
+        })
+
+        await _atd04.responder(resposta)
+
+        assert _atd04.estado["etapa"] == "aguardando_retorno_edicao"
+        assert _atd04.estado["vaga_edicao_id"] == vaga_id
+        # AC10: escolha certa limpa a lista e o contador
+        assert "vagas_listadas_acao" not in _atd04.estado
+        assert "erros_selecao_vaga" not in _atd04.estado
+        _atd04.escape.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("resposta", "vaga_id"), [("2", "vaga-2"), ("#101", "vaga-1"), ("primeira", "vaga-3")])
+    async def test_ac14_cancelamento_aceita_as_mesmas_formas(self, _atd04, resposta, vaga_id):
+        vagas = self._tres_vagas()
+        _atd04.preparar("selecionando_vaga_cancelamento", vagas, {
+            "vagas_listadas_acao": _listadas_atd04(vagas), "erros_selecao_vaga": 0,
+        })
+        await _atd04.responder(resposta)
+        assert _atd04.estado["etapa"] == "confirmando_cancelamento"
+        assert _atd04.estado["vaga_cancelar_id"] == vaga_id
+        assert "vagas_listadas_acao" not in _atd04.estado
+
+    @pytest.mark.asyncio
+    async def test_ac5_conflito_posicao_e_referencia_vale_a_posicao(self, _atd04):
+        # posição 2 = vaga-B (#50); vaga-A (posição 1) tem numero_vaga 2
+        vaga_a = {**_vaga_atd04(9), "id": "vaga-A", "numero_vaga": 2}
+        vaga_b = {**_vaga_atd04(8), "id": "vaga-B", "numero_vaga": 50}
+        _atd04.preparar("selecionando_vaga_edicao", [vaga_a, vaga_b], {
+            "vagas_listadas_acao": _listadas_atd04([vaga_a, vaga_b]), "erros_selecao_vaga": 0,
+        })
+        await _atd04.responder("2")
+        assert _atd04.estado["vaga_edicao_id"] == "vaga-B"
+
+    @pytest.mark.asyncio
+    async def test_ac5_extenso_nunca_vale_como_referencia(self, _atd04):
+        """"três" com só 2 vagas na lista não procura a vaga #3."""
+        vagas = [{**_vaga_atd04(2), "numero_vaga": 3}, _vaga_atd04(1)]
+        _atd04.preparar("selecionando_vaga_edicao", vagas, {
+            "vagas_listadas_acao": _listadas_atd04(vagas), "erros_selecao_vaga": 0,
+        })
+        await _atd04.responder("três")
+        assert _atd04.estado["etapa"] == "selecionando_vaga_edicao"
+        assert _atd04.estado["erros_selecao_vaga"] == 1
+
+    @pytest.mark.asyncio
+    async def test_ac4_posicao_segue_a_lista_enviada_mesmo_com_vaga_nova_no_banco(self, _atd04):
+        enviadas = [_vaga_atd04(2), _vaga_atd04(1)]
+        vaga_nova = _vaga_atd04(5)  # mais recente, seria a posição 1 numa lista de agora
+        _atd04.preparar("selecionando_vaga_edicao", [vaga_nova, *enviadas], {
+            "vagas_listadas_acao": _listadas_atd04(enviadas), "erros_selecao_vaga": 0,
+        })
+        await _atd04.responder("1")
+        assert _atd04.estado["vaga_edicao_id"] == "vaga-2"
+
+    @pytest.mark.asyncio
+    async def test_fluxo_antigo_sem_lista_gravada_usa_a_lista_de_agora(self, _atd04):
+        _atd04.preparar("selecionando_vaga_edicao", [_vaga_atd04(1), _vaga_atd04(2)])
+        await _atd04.responder("#101")
+        assert _atd04.estado["vaga_edicao_id"] == "vaga-1"
+
+    @pytest.mark.parametrize(("texto", "esperado"), [
+        ("12.345.678/0001-99", (None, False)),
+        ("meu cnpj é 12.345.678/0001-99", (None, False)),
+        ("#111", (111, False)),
+        ("vaga 111", (111, False)),
+        ("quero a primeira", (None, False)),
+        ("primeira", (1, True)),
+        ("a vaga dois", (2, True)),
+        ("", (None, False)),
+    ])
+    def test_ac5_extracao_do_numero(self, texto, esperado):
+        assert emp._numero_da_escolha_vaga(texto) == esperado
+
+
+class TestErrosSelecaoVagaAtd04:
+    """AC8 a AC10, AC16: aviso com a lista, oferta de saída no 2º erro, equipe no seguinte."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("etapa", ["selecionando_vaga_edicao", "selecionando_vaga_cancelamento"])
+    async def test_ac16_dois_erros_oferecem_saida_e_o_terceiro_transfere(self, _atd04, etapa):
+        vagas = [_vaga_atd04(2), _vaga_atd04(1)]
+        _atd04.preparar(etapa, vagas, {"vagas_listadas_acao": _listadas_atd04(vagas), "erros_selecao_vaga": 0})
+
+        await _atd04.responder("57")  # número fora da lista
+        assert _atd04.estado["erros_selecao_vaga"] == 1
+        primeiro = _atd04.textos()[-1]
+        assert primeiro.startswith("Não encontrei essa vaga na lista.")
+        assert "1. *Vaga 2* (#102)" in primeiro and "2. *Vaga 1* (#101)" in primeiro
+
+        await _atd04.responder("xyz")  # texto sem número que o classificador não trata
+        assert _atd04.estado["erros_selecao_vaga"] == 2
+        assert _atd04.textos()[-1] == emp._MSG_OFERTA_SAIDA_SELECAO_VAGA
+        assert "*menu*" in emp._MSG_OFERTA_SAIDA_SELECAO_VAGA
+        assert "*atendente*" in emp._MSG_OFERTA_SAIDA_SELECAO_VAGA
+        _atd04.transbordo.assert_not_awaited()
+
+        await _atd04.responder("99")
+        _atd04.transbordo.assert_awaited_once()
+        assert _atd04.transbordo.call_args.kwargs["motivo"] == "empresa_selecao_vaga_confusao"
+        assert _atd04.estado == {**_EMPRESA_ATD04, "etapa": "menu_empresa_acoes"}
+
+    @pytest.mark.asyncio
+    async def test_ac8_texto_sem_numero_passa_pelo_classificador_antes_de_contar_erro(self, _atd04):
+        vagas = [_vaga_atd04(1)]
+        _atd04.preparar("selecionando_vaga_edicao", vagas, {"vagas_listadas_acao": _listadas_atd04(vagas)})
+        _atd04.escape.return_value = True
+
+        await _atd04.responder("deixa pra lá, quero encerrar")
+
+        _atd04.escape.assert_awaited_once()
+        assert _atd04.estado.get("erros_selecao_vaga") is None
+        assert _atd04.textos() == []
+
+    @pytest.mark.asyncio
+    async def test_ac8_numero_fora_da_lista_nao_chama_o_classificador(self, _atd04):
+        vagas = [_vaga_atd04(1)]
+        _atd04.preparar("selecionando_vaga_edicao", vagas, {"vagas_listadas_acao": _listadas_atd04(vagas)})
+        await _atd04.responder("57")
+        _atd04.escape.assert_not_awaited()
+        assert _atd04.estado["erros_selecao_vaga"] == 1
+
+    @pytest.mark.asyncio
+    async def test_ac9_atendente_depois_da_oferta_transfere_sem_classificador(self, _atd04):
+        vagas = [_vaga_atd04(1)]
+        _atd04.preparar("selecionando_vaga_cancelamento", vagas, {
+            "vagas_listadas_acao": _listadas_atd04(vagas), "erros_selecao_vaga": 2,
+        })
+        await _atd04.responder("Atendente")
+        _atd04.escape.assert_not_awaited()
+        _atd04.transbordo.assert_awaited_once()
+        assert _atd04.transbordo.call_args.kwargs["motivo"] == "pedido_atendente_humano"
+        assert _atd04.estado == {**_EMPRESA_ATD04, "etapa": "menu_empresa_acoes"}
+
+    @pytest.mark.asyncio
+    async def test_ac10_listar_de_novo_zera_o_contador(self, _atd04):
+        vagas = [_vaga_atd04(1)]
+        _atd04.preparar("menu_empresa_acoes", vagas, {"erros_selecao_vaga": 2})
+        await _atd04.responder("3")
+        assert _atd04.estado["erros_selecao_vaga"] == 0
+
+    @pytest.mark.asyncio
+    async def test_ac10_menu_zera_o_contador(self, monkeypatch, _isola_enviar):
+        estado, _ = _prep_entrada_atd03(monkeypatch, "selecionando_vaga_edicao", {
+            **_EMPRESA_ATD03, "vagas_listadas_acao": [{"id": "v1"}], "erros_selecao_vaga": 2,
+        })
+        await _entrada_atd03("menu")
+        assert estado == {**_EMPRESA_ATD03, "etapa": "menu_empresa_acoes"}
+
+
+class TestSelecaoVagaPelaEntradaAtd04:
+    """AC9 e AC16 pela porta de entrada real (bypass do "menu", pedidos de atendente por frase,
+    dúvida pendente e convites passam antes da etapa): "atendente" sozinho chega ao atalho da
+    seleção e o 3º erro transfere."""
+
+    @staticmethod
+    def _preparar(monkeypatch, vagas):
+        estado, mock_sb = _prep_entrada_atd03(monkeypatch, "menu_empresa_acoes", dict(_EMPRESA_ATD03))
+        fake_vagas = _FakeVagasAtd04(vagas)
+        tabela_original = mock_sb.table
+
+        def _table(nome):
+            return fake_vagas.table(nome) if nome == "vagas" else tabela_original(nome)
+
+        mock_sb.table = _table
+        transbordo = AsyncMock(return_value=True)
+        monkeypatch.setattr(emp, "_acionar_transbordo_empregabilidade", transbordo)
+        monkeypatch.setattr(emp, "_escape_semantico_ou_none", AsyncMock(return_value=False))
+        return estado, transbordo
+
+    @pytest.mark.asyncio
+    async def test_dois_erros_e_atendente_pela_entrada(self, monkeypatch, _isola_enviar):
+        estado, transbordo = self._preparar(monkeypatch, [_vaga_atd04(1), _vaga_atd04(2)])
+
+        await _entrada_atd03("3")
+        assert estado["etapa"] == "selecionando_vaga_edicao"
+        await _entrada_atd03("xyz")
+        assert estado["erros_selecao_vaga"] == 1
+        await _entrada_atd03("xyz")
+        assert estado["erros_selecao_vaga"] == 2
+        assert _isola_enviar.call_args.args[3] == emp._MSG_OFERTA_SAIDA_SELECAO_VAGA
+
+        await _entrada_atd03("atendente")
+
+        transbordo.assert_awaited_once()
+        assert transbordo.call_args.kwargs["motivo"] == "pedido_atendente_humano"
+        assert estado == {**_EMPRESA_ATD03, "etapa": "menu_empresa_acoes"}
+
+    @pytest.mark.asyncio
+    async def test_terceiro_erro_transfere_pela_entrada(self, monkeypatch, _isola_enviar):
+        estado, transbordo = self._preparar(monkeypatch, [_vaga_atd04(1)])
+
+        for texto in ("4", "57", "xyz", "88"):
+            await _entrada_atd03(texto)
+
+        transbordo.assert_awaited_once()
+        assert transbordo.call_args.kwargs["motivo"] == "empresa_selecao_vaga_confusao"
+        assert estado == {**_EMPRESA_ATD03, "etapa": "menu_empresa_acoes"}
+
+    @pytest.mark.asyncio
+    async def test_escolha_pela_entrada_devolve_o_link(self, monkeypatch, _isola_enviar):
+        estado, _ = self._preparar(monkeypatch, [_vaga_atd04(1), _vaga_atd04(2)])
+        await _entrada_atd03("3")
+        await _entrada_atd03("#101")
+        assert estado["etapa"] == "aguardando_retorno_edicao"
+        assert estado["vaga_edicao_id"] == "vaga-1"

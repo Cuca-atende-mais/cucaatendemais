@@ -97,6 +97,40 @@ _NEGATIVO_FORA_HORARIO_CURTO = (
 )
 _REGEX_NUMERO_VAGA_ISOLADO = re.compile(r"(?:^|\s)(\d{1,4})(?:\s|$)")
 
+# S-ATD-04: seleção da vaga para editar ou cancelar pelo WhatsApp.
+# Regra única (AC1): o que cada ação NÃO deixa listar nem escolher.
+_STATUS_EXCLUIDOS_ACAO_VAGA = {
+    "edicao": ("cancelada", "preenchida"),
+    "cancelamento": ("cancelada",),
+}
+_ETAPA_SELECAO_ACAO_VAGA = {
+    "edicao": "selecionando_vaga_edicao",
+    "cancelamento": "selecionando_vaga_cancelamento",
+}
+_LIMITE_LISTA_VAGAS_ACAO = 10
+# Na lista do cancelamento, as preenchidas aparecem depois das demais (ver _buscar_vagas_selecionaveis).
+_STATUS_FIM_DA_LISTA_ACAO = "preenchida"
+# Chaves do fluxo que só valem durante a seleção (AC4, AC8 a AC10).
+_CHAVE_VAGAS_LISTADAS_ACAO = "vagas_listadas_acao"
+_CHAVE_ERROS_SELECAO_VAGA = "erros_selecao_vaga"
+# AC9: no 2º erro seguido o bot oferece as saídas; no erro seguinte, transfere.
+_ERROS_SELECAO_VAGA_OFERTA_SAIDA = 2
+# Aceita "1", "#111", "# 111", "vaga 111", "1." e "111?". O "#" encostado no número não casava no
+# regex antigo. A pontuação final só conta seguida de espaço ou fim, para "12.345.678/0001-99"
+# (CNPJ) continuar sem casar.
+_REGEX_ESCOLHA_VAGA = re.compile(r"(?:^|\s)(?:#\s?)?(\d{1,4})(?=\s|$|[.,!?;:](?:\s|$))")
+_POSICAO_POR_EXTENSO = {
+    "um": 1, "uma": 1, "primeiro": 1, "primeira": 1,
+    "dois": 2, "duas": 2, "segundo": 2, "segunda": 2,
+    "tres": 3, "terceiro": 3, "terceira": 3,
+}
+_PREFIXOS_ESCOLHA_POR_EXTENSO = ("a vaga ", "vaga ", "a ", "o ")
+_PEDIDO_ATENDENTE_CURTO = {"atendente", "equipe", "humano", "atendimento", "a equipe", "um atendente"}
+_MSG_OFERTA_SAIDA_SELECAO_VAGA = (
+    "Não consegui identificar a vaga. Responda *menu* para voltar às opções "
+    "ou *atendente* para falar com a equipe."
+)
+
 _MENU_ACOES_EMPRESA = (
     "1️⃣ Cadastrar nova vaga\n"
     "2️⃣ Consultar status de uma vaga\n"
@@ -2384,10 +2418,9 @@ async def _processar_empresa(
             await _set_fluxo_async(conversa_id, {**fluxo, "etapa": "consulta_empresa"})
             await _processar_consulta_empresa("todas", phone, instance_name, token, fluxo, conversa_id)
         elif t in ("3", "editar", "alterar", "modificar"):
-            await _set_fluxo_async(conversa_id, {**fluxo, "etapa": "selecionando_vaga_edicao"})
+            # S-ATD-04 (AC7): a etapa de seleção só é gravada dentro da listagem, quando há vaga.
             await _listar_vagas_para_acao(empresa_id, instance_name, token, phone, "edicao", conversa_id, fluxo)
         elif t in ("4", "cancelar", "encerrar vaga", "remover vaga"):
-            await _set_fluxo_async(conversa_id, {**fluxo, "etapa": "selecionando_vaga_cancelamento"})
             await _listar_vagas_para_acao(empresa_id, instance_name, token, phone, "cancelamento", conversa_id, fluxo)
         else:
             # S-WM-20 Task 5: parser (match exato) falhou — antes ia direto para
@@ -2428,33 +2461,14 @@ async def _processar_empresa(
     # --- ETAPA: selecionando_vaga_edicao ---
     if etapa == "selecionando_vaga_edicao":
         empresa_id = fluxo.get("empresa_id")
-        match_num = _REGEX_NUMERO_VAGA_ISOLADO.search(texto)
-        if not match_num:
-            # S-WM-20 Task 5: sem número — antes só pedia de novo, sem entender
-            # que o usuário pode ter mudado de assunto ou desistido.
-            if await _escape_semantico_ou_none(
-                texto, "empresa", etapa, conversa_id, phone, instance_name, token, lead_id,
-                unidade_cuca,
-            ):
-                return
-            await e("Por favor, informe o *número* da vaga que deseja editar (ex: 1, 2, 3...):")
-            return
-        num = match_num.group(1)
-        def _buscar_vaga_edicao():
-            vagas_res = supabase.table("vagas").select(
-                "id, titulo, status, numero_vaga"
-            ).eq("empresa_id", empresa_id).not_.in_("status", ["cancelada"]).execute()
-            return next(
-                (v for v in (vagas_res.data or []) if str(v.get("numero_vaga", "")) == num),
-                None
-            )
-
-        vaga_match = await _supabase_to_thread(_buscar_vaga_edicao)
-        if not vaga_match:
-            await e("Vaga não encontrada ou não disponível para edição. Informe outro número:")
-            return
-        if vaga_match["status"] == "preenchida":
-            await e(f"A vaga *{vaga_match['titulo']}* já está preenchida e não pode ser editada.")
+        # S-ATD-04: escolha pela posição ou pelo número da vaga, com a mesma regra da lista. A vaga
+        # preenchida não aparece nem é aceita (AC1, AC11); erros seguidos levam à oferta de saída.
+        vaga_match = await _escolher_vaga_para_acao(
+            acao="edicao", texto=texto, fluxo=fluxo, etapa=etapa, conversa_id=conversa_id,
+            phone=phone, instance_name=instance_name, token=token, lead_id=lead_id,
+            unidade_cuca=unidade_cuca,
+        )
+        if vaga_match is None:
             return
         link_edicao = _assinar_link_portal(
             "/empregabilidade/vagas/editar",
@@ -2468,7 +2482,7 @@ async def _processar_empresa(
             "Após o envio, você receberá uma confirmação aqui. As alterações serão validadas pela equipe CUCA antes de a vaga voltar a aceitar candidaturas."
         )
         await _set_fluxo_async(conversa_id, {
-            **fluxo,
+            **_fluxo_sem_selecao_vaga(fluxo),
             "etapa": "aguardando_retorno_edicao",
             "link_formulario_exp": _exp_link_formulario(),
             "vaga_edicao_id": vaga_match["id"],
@@ -2515,31 +2529,13 @@ async def _processar_empresa(
 
     # --- ETAPA: selecionando_vaga_cancelamento ---
     if etapa == "selecionando_vaga_cancelamento":
-        empresa_id = fluxo.get("empresa_id")
-        match_num = _REGEX_NUMERO_VAGA_ISOLADO.search(texto)
-        if not match_num:
-            # S-WM-20 Task 5: mesmo tratamento de selecionando_vaga_edicao.
-            if await _escape_semantico_ou_none(
-                texto, "empresa", etapa, conversa_id, phone, instance_name, token, lead_id,
-                unidade_cuca,
-            ):
-                return
-            await e("Por favor, informe o *número* da vaga que deseja cancelar (ex: 1, 2, 3...):")
-            return
-        num = match_num.group(1)
-        def _buscar_vaga_cancelamento():
-            vagas_res = supabase.table("vagas").select(
-                "id, titulo, status, numero_vaga, created_at"
-            ).eq("empresa_id", empresa_id).execute()
-            return next(
-                (v for v in (vagas_res.data or [])
-                 if str(v.get("numero_vaga", "")) == num and v["status"] not in ("cancelada",)),
-                None
-            )
-
-        vaga_match = await _supabase_to_thread(_buscar_vaga_cancelamento)
-        if not vaga_match:
-            await e("Vaga não encontrada ou já cancelada. Informe outro número ou diga *encerrar*.")
+        # S-ATD-04: mesma escolha da edição, com a regra do cancelamento (só a cancelada fica fora).
+        vaga_match = await _escolher_vaga_para_acao(
+            acao="cancelamento", texto=texto, fluxo=fluxo, etapa=etapa, conversa_id=conversa_id,
+            phone=phone, instance_name=instance_name, token=token, lead_id=lead_id,
+            unidade_cuca=unidade_cuca,
+        )
+        if vaga_match is None:
             return
         data_criacao = vaga_match.get("created_at", "")[:10] if vaga_match.get("created_at") else ""
         await e(
@@ -2550,7 +2546,7 @@ async def _processar_empresa(
             "Confirma o cancelamento? Responda *sim* para confirmar ou *não* para voltar."
         )
         await _set_fluxo_async(conversa_id, {
-            **fluxo,
+            **_fluxo_sem_selecao_vaga(fluxo),
             "etapa": "confirmando_cancelamento",
             "vaga_cancelar_id": vaga_match["id"],
             "vaga_cancelar_titulo": vaga_match["titulo"],
@@ -3255,6 +3251,143 @@ async def _processar_empresa(
 # Helper: lista vagas da empresa para edição ou cancelamento
 # ---------------------------------------------------------------------------
 
+def _consulta_vagas_selecionaveis(empresa_id: str, acao: str, *, excluir_tambem: tuple = ()):
+    """S-ATD-04 (AC1): regra única de quais vagas a empresa pode escolher para editar ou cancelar.
+    A listagem e a conferência da escolha partem desta mesma consulta, então uma vaga que não
+    aparece na lista nunca é aceita, e vice-versa. `excluir_tambem` só estreita a regra (usado
+    para montar a lista em grupos), nunca a amplia."""
+    excluidos = list(_STATUS_EXCLUIDOS_ACAO_VAGA[acao]) + list(excluir_tambem)
+    return supabase.table("vagas").select(
+        "id, titulo, status, numero_vaga, created_at"
+    ).eq("empresa_id", empresa_id).not_.in_("status", excluidos)
+
+
+def _buscar_vagas_selecionaveis(empresa_id: str, acao: str) -> list[dict]:
+    """AC2: até 10 vagas, da mais nova para a mais antiga.
+
+    Quando a ação aceita vaga preenchida (cancelamento), as preenchidas vão para o fim da lista:
+    primeiro as demais (aberta, pré-cadastro), depois as preenchidas, cada grupo da mais nova para
+    a mais antiga. Assim uma vaga aberta antiga não fica de fora por causa de várias preenchidas
+    mais novas. A edição não aceita preenchida, então segue com uma consulta só."""
+    if _STATUS_FIM_DA_LISTA_ACAO in _STATUS_EXCLUIDOS_ACAO_VAGA[acao]:
+        res = _consulta_vagas_selecionaveis(empresa_id, acao).order(
+            "created_at", desc=True
+        ).limit(_LIMITE_LISTA_VAGAS_ACAO).execute()
+        return res.data or []
+
+    res_ativas = _consulta_vagas_selecionaveis(
+        empresa_id, acao, excluir_tambem=(_STATUS_FIM_DA_LISTA_ACAO,)
+    ).order("created_at", desc=True).limit(_LIMITE_LISTA_VAGAS_ACAO).execute()
+    ativas = res_ativas.data or []
+    faltam = _LIMITE_LISTA_VAGAS_ACAO - len(ativas)
+    if faltam <= 0:
+        return ativas
+    res_fim = _consulta_vagas_selecionaveis(empresa_id, acao).eq(
+        "status", _STATUS_FIM_DA_LISTA_ACAO
+    ).order("created_at", desc=True).limit(faltam).execute()
+    return ativas + (res_fim.data or [])
+
+
+def _vaga_selecionavel_por_id(empresa_id: str, acao: str, vaga_id: str) -> dict | None:
+    """Confere, na hora da escolha, que a vaga ainda passa pela regra única (o status pode ter
+    mudado entre o envio da lista e a resposta)."""
+    res = _consulta_vagas_selecionaveis(empresa_id, acao).eq("id", vaga_id).limit(1).execute()
+    dados = res.data or []
+    return dados[0] if dados else None
+
+
+def _resumo_vagas_listadas(vagas: list[dict]) -> list[dict]:
+    """AC4: o que fica gravado no fluxo junto com a etapa. A posição na lista é o índice + 1."""
+    return [
+        {
+            "id": v["id"],
+            "numero_vaga": v.get("numero_vaga"),
+            "titulo": v.get("titulo") or "",
+            "status": v.get("status") or "",
+        }
+        for v in vagas
+    ]
+
+
+def _texto_lista_vagas_acao(acao: str, listadas: list[dict]) -> str:
+    """AC3 e AC6: lista numerada pela posição, com a referência da vaga, e a instrução citando o
+    que a lista mostra."""
+    verbo = "editar" if acao == "edicao" else "cancelar"
+    linhas = [f"📋 *Vagas que você pode {verbo}:*\n"]
+    for posicao, v in enumerate(listadas, start=1):
+        referencia = f" (#{v['numero_vaga']})" if v.get("numero_vaga") is not None else ""
+        linhas.append(f"{posicao}. *{v['titulo']}*{referencia} — {v['status']}")
+    exemplo_ref = next(
+        (v["numero_vaga"] for v in listadas if v.get("numero_vaga") is not None), None
+    )
+    if exemplo_ref is not None:
+        instrucao = (
+            "Responda com o número da posição (ex.: *1*) ou o número da vaga "
+            f"(ex.: *#{exemplo_ref}*)."
+        )
+    else:
+        instrucao = "Responda com o número da posição (ex.: *1*)."
+    linhas.append(f"\n{instrucao}")
+    return "\n".join(linhas)
+
+
+def _numero_da_escolha_vaga(texto: str) -> tuple[int | None, bool]:
+    """AC5: extrai o número da resposta. Devolve (número, só_posição). Posição por extenso
+    ("um", "primeira") só vale como posição, nunca como número de referência."""
+    m = _REGEX_ESCOLHA_VAGA.search((texto or "").strip().lower())
+    if m:
+        return int(m.group(1)), False
+    normalizado = _normalizar_texto_curto(texto)
+    for prefixo in _PREFIXOS_ESCOLHA_POR_EXTENSO:
+        if normalizado.startswith(prefixo):
+            normalizado = normalizado[len(prefixo):]
+            break
+    posicao = _POSICAO_POR_EXTENSO.get(normalizado)
+    if posicao is not None:
+        return posicao, True
+    return None, False
+
+
+def _resolver_escolha_vaga(texto: str, listadas: list[dict]) -> tuple[bool, dict | None]:
+    """AC5: devolve (veio_número, vaga_da_lista). Um número que é posição válida vale como
+    posição, mesmo que também seja o `numero_vaga` de outra vaga da lista."""
+    numero, so_posicao = _numero_da_escolha_vaga(texto)
+    if numero is None:
+        return False, None
+    if 1 <= numero <= len(listadas):
+        return True, listadas[numero - 1]
+    if not so_posicao:
+        for v in listadas:
+            if v.get("numero_vaga") is not None and str(v["numero_vaga"]) == str(numero):
+                return True, v
+    return True, None
+
+
+def _fluxo_sem_selecao_vaga(fluxo: dict) -> dict:
+    """AC10: ao sair da etapa de seleção, a lista gravada e o contador de erros saem junto."""
+    return {
+        k: v for k, v in fluxo.items()
+        if k not in (_CHAVE_VAGAS_LISTADAS_ACAO, _CHAVE_ERROS_SELECAO_VAGA)
+    }
+
+
+async def _avisar_sem_vagas_e_mostrar_menu(
+    acao: str, fluxo: dict, instance_name: str, token: str, phone: str, conversa_id: str,
+):
+    """AC7: sem vaga para listar, a empresa volta ao menu dela em vez de ficar presa."""
+    aviso = (
+        "Você não tem vagas que possam ser editadas agora."
+        if acao == "edicao"
+        else "Você não tem vagas ativas para cancelar."
+    )
+    await _enviar(
+        instance_name, token, phone,
+        f"{aviso}\n\nO que deseja fazer?\n\n{_MENU_ACOES_EMPRESA}",
+        conversa_id=conversa_id,
+    )
+    await _set_fluxo_async(conversa_id, _fluxo_menu_empresa(fluxo))
+
+
 async def _listar_vagas_para_acao(
     empresa_id: str,
     instance_name: str,
@@ -3264,44 +3397,108 @@ async def _listar_vagas_para_acao(
     conversa_id: str,
     fluxo: dict,
 ):
-    """Lista vagas disponíveis para edição ou cancelamento e aguarda escolha."""
+    """Lista as vagas que a empresa pode editar ou cancelar e grava a etapa de seleção.
 
-    async def e(msg: str):
-        await _enviar(instance_name, token, phone, msg, conversa_id=conversa_id)
-
-    if acao == "edicao":
-        status_excluidos = ["cancelada", "preenchida"]
-        verbo = "editar"
-        instrucao = "Informe o *número* da vaga que deseja editar:"
-    else:
-        status_excluidos = ["cancelada"]
-        verbo = "cancelar"
-        instrucao = "Informe o *número* da vaga que deseja cancelar:"
-
-    def _buscar_vagas():
-        return supabase.table("vagas").select(
-            "id, titulo, status, numero_vaga"
-        ).eq("empresa_id", empresa_id).not_.in_("status", status_excluidos).order("numero_vaga", desc=False).limit(10).execute()
-
-    vagas_res = await _supabase_to_thread(_buscar_vagas)
-
-    vagas = vagas_res.data or []
-    if not vagas:
-        msg_vazia = (
-            "Não há vagas disponíveis para edição no momento."
-            if acao == "edicao"
-            else "Não há vagas ativas para cancelar."
-        )
-        await e(msg_vazia)
+    S-ATD-04: a etapa de seleção só é gravada quando há vaga para listar (AC7), junto com a lista
+    enviada (AC4) e o contador de erros zerado (AC10)."""
+    vagas = await _supabase_to_thread(lambda: _buscar_vagas_selecionaveis(empresa_id, acao))
+    listadas = _resumo_vagas_listadas(vagas)
+    if not listadas:
+        await _avisar_sem_vagas_e_mostrar_menu(acao, fluxo, instance_name, token, phone, conversa_id)
         return
 
-    linhas = [f"📋 *Vagas disponíveis para {verbo}:*\n"]
-    for v in vagas:
-        numero_ref = f"#{v['numero_vaga']}" if v.get("numero_vaga") else f"...{v['id'][-6:].upper()}"
-        linhas.append(f"• {numero_ref} *{v['titulo']}* — {v['status']}")
-    linhas.append(f"\n{instrucao}")
+    await _enviar(
+        instance_name, token, phone, _texto_lista_vagas_acao(acao, listadas),
+        conversa_id=conversa_id,
+    )
+    await _set_fluxo_async(conversa_id, {
+        **_fluxo_sem_selecao_vaga(fluxo),
+        "perfil": "empresa",
+        "etapa": _ETAPA_SELECAO_ACAO_VAGA[acao],
+        _CHAVE_VAGAS_LISTADAS_ACAO: listadas,
+        _CHAVE_ERROS_SELECAO_VAGA: 0,
+    })
 
-    await e("\n".join(linhas))
+
+async def _escolher_vaga_para_acao(
+    *,
+    acao: str,
+    texto: str,
+    fluxo: dict,
+    etapa: str,
+    conversa_id: str,
+    phone: str,
+    instance_name: str,
+    token: str,
+    lead_id: str,
+    unidade_cuca: str,
+) -> dict | None:
+    """S-ATD-04: interpreta a resposta nas etapas de seleção de vaga.
+
+    Devolve a vaga escolhida (ainda dentro da regra única) para o chamador seguir com a ação.
+    Devolve None quando a mensagem já foi tratada aqui: pedido de atendente, saída pelo
+    classificador, aviso de erro, oferta de saída ou transferência para a equipe (AC8, AC9)."""
+    empresa_id = fluxo.get("empresa_id")
+    listadas = fluxo.get(_CHAVE_VAGAS_LISTADAS_ACAO)
+    if listadas is None:
+        # Conversa que já estava nesta etapa antes da S-ATD-04: sem lista gravada, vale a lista
+        # de agora, montada pela mesma regra.
+        vagas = await _supabase_to_thread(lambda: _buscar_vagas_selecionaveis(empresa_id, acao))
+        listadas = _resumo_vagas_listadas(vagas)
+        if not listadas:
+            await _avisar_sem_vagas_e_mostrar_menu(
+                acao, fluxo, instance_name, token, phone, conversa_id,
+            )
+            return None
+        fluxo = {**fluxo, _CHAVE_VAGAS_LISTADAS_ACAO: listadas}
+
+    veio_numero, escolhida = _resolver_escolha_vaga(texto, listadas)
+    if escolhida is not None:
+        vaga = await _supabase_to_thread(
+            lambda: _vaga_selecionavel_por_id(empresa_id, acao, escolhida["id"])
+        )
+        if vaga is not None:
+            return vaga
+    elif not veio_numero:
+        if _normalizar_texto_curto(texto) in _PEDIDO_ATENDENTE_CURTO:
+            # Resposta à oferta do AC9 ("responda *atendente*"), sem chamar o classificador.
+            await _set_fluxo_async(conversa_id, _fluxo_menu_empresa(fluxo))
+            await _acionar_transbordo_empregabilidade(
+                conversa_id=conversa_id, unidade_cuca=unidade_cuca,
+                instance_name=instance_name, token=token, phone=phone, lead_id=lead_id,
+                motivo="pedido_atendente_humano",
+                mensagem_sucesso="Sua solicitação foi registrada. Em breve você será atendido por nossa equipe.",
+            )
+            return None
+        # S-WM-20 Task 5: sem número, o classificador vê se a empresa mudou de assunto ou desistiu.
+        if await _escape_semantico_ou_none(
+            texto, "empresa", etapa, conversa_id, phone, instance_name, token, lead_id,
+            unidade_cuca,
+        ):
+            return None
+
+    # AC8: resposta inválida conta 1 erro (inclui vaga fora da lista, como a preenchida na
+    # edição, AC11).
+    erros = int(fluxo.get(_CHAVE_ERROS_SELECAO_VAGA) or 0) + 1
+    if erros > _ERROS_SELECAO_VAGA_OFERTA_SAIDA:
+        # AC9: depois da oferta de saída, a próxima resposta inválida vai para a equipe. A empresa
+        # fica no menu dela, para não voltar a esta etapa quando a conversa retornar ao bot.
+        await _set_fluxo_async(conversa_id, _fluxo_menu_empresa(fluxo))
+        await _acionar_transbordo_empregabilidade(
+            conversa_id=conversa_id, unidade_cuca=unidade_cuca,
+            instance_name=instance_name, token=token, phone=phone, lead_id=lead_id,
+            motivo="empresa_selecao_vaga_confusao",
+            mensagem_sucesso="Sua solicitação foi registrada. Em breve você será atendido por nossa equipe.",
+        )
+        return None
+
+    if erros >= _ERROS_SELECAO_VAGA_OFERTA_SAIDA:
+        msg = _MSG_OFERTA_SAIDA_SELECAO_VAGA
+    else:
+        msg = f"Não encontrei essa vaga na lista. 🤔\n\n{_texto_lista_vagas_acao(acao, listadas)}"
+    await _enviar(instance_name, token, phone, msg, conversa_id=conversa_id)
+    await _set_fluxo_async(conversa_id, {**fluxo, _CHAVE_ERROS_SELECAO_VAGA: erros})
+    return None
 
 
 # ---------------------------------------------------------------------------
