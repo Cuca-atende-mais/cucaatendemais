@@ -28,6 +28,14 @@ export const EPM_SITUACAO_VAGAS = {
     rede: "epm_vagas_abertas_rede",
 } as const
 
+// Edição completa: libera, na tela da equipe, os campos que a empresa preencheu (título, descrição,
+// contrato, salário etc. na vaga; empresa e contato do responsável na seleção). Vale junto com
+// `empreg_vagas`/`empreg_selecao` "editar", que continua sendo o que o banco exige para salvar.
+export const EPM_EDICAO_COMPLETA = {
+    vaga: "epm_vaga_editar_completa",
+    selecao: "epm_selecao_editar_completa",
+} as const
+
 export const GRUPOS_EMPREGABILIDADE_GESTAO: GrupoPermissao[] = [
     {
         category: "Empregabilidade — Feedback das empresas",
@@ -54,6 +62,13 @@ export const GRUPOS_EMPREGABILIDADE_GESTAO: GrupoPermissao[] = [
             { id: EPM_SITUACAO_VAGAS.ver, label: "Ver o relatório Situação de vagas (menu Relatórios)", acoes: ACAO_UNICA },
             { id: EPM_SITUACAO_VAGAS.exportar, label: "Baixar o relatório Situação de vagas em Excel", acoes: ACAO_UNICA },
             { id: EPM_SITUACAO_VAGAS.rede, label: "Ver as vagas e seleções de todas as unidades (sem ela, só a própria unidade)", acoes: ACAO_UNICA },
+        ],
+    },
+    {
+        category: "Empregabilidade — Edição completa de vagas e seleções",
+        modules: [
+            { id: EPM_EDICAO_COMPLETA.vaga, label: "Editar todos os campos da vaga, inclusive os preenchidos pela empresa (exige também Gestão de Vagas: editar)", acoes: ACAO_UNICA },
+            { id: EPM_EDICAO_COMPLETA.selecao, label: "Editar todos os campos da seleção, inclusive empresa e contato do responsável (exige também Gestão de Vagas: editar)", acoes: ACAO_UNICA },
         ],
     },
 ]
