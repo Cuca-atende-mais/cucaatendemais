@@ -16,6 +16,30 @@ import { validarDataSelecaoPrevista, hojeBrasilISO } from "@/lib/empregabilidade
 import { CamposUnidadesVaga, useErrosUnidades, type UnidadeOpcao } from "@/components/empregabilidade/campos-unidades-vaga"
 import { LiberadoPorVaga } from "@/components/empregabilidade/quadro-unidades-vaga"
 import { temErros, validarUnidadesVaga } from "@/lib/empregabilidade/unidades-vaga"
+import { EPM_EDICAO_COMPLETA } from "@/lib/rbac/catalogo-empregabilidade-gestao"
+import { camposAlterados, inteiroOuNull, opcoesComAtual } from "@/lib/empregabilidade/edicao-completa-vaga"
+
+// Opções dos campos que só a empresa preenchia (mesmos valores do formulário /empregabilidade/vagas/nova).
+const TIPOS_CONTRATO_MODAL: Array<{ value: string; label: string }> = [
+    { value: "clt", label: "CLT" },
+    { value: "estagio", label: "Estágio" },
+    { value: "aprendiz", label: "Jovem Aprendiz" },
+    { value: "pj", label: "PJ / Freelancer" },
+    { value: "temporario", label: "Temporário" },
+    { value: "autonomo", label: "Autônomo" },
+]
+const ESCOLARIDADES = ["Fundamental Incompleto", "Fundamental Completo", "Médio Incompleto", "Médio Completo", "Superior Incompleto", "Superior Completo"]
+const TIPOS_SELECAO: Record<string, string> = {
+    coleta_curriculo: "Coleta de Currículo",
+    entrevista_unidade: "Entrevista na Unidade",
+    triagem_cuca: "Triagem Inicial pelo CUCA",
+}
+const LOCAIS_ENTREVISTA: Record<string, string> = {
+    na_empresa: "Na Empresa Contratante",
+    no_cuca: "No CUCA",
+    online: "Online",
+}
+const SEM_ESCOLARIDADE = "__nao_exigida__"
 
 interface VagaModalProps {
     open: boolean
@@ -94,6 +118,9 @@ export function VagaModal({ open, onOpenChange, onSuccess, vaga }: VagaModalProp
     // propósito — vagas antigas nasceram com `data_selecao_prevista = NULL` e não podem travar
     // a equipe numa correção não relacionada (AC6).
     const [dataSelecaoPrevista, setDataSelecaoPrevista] = useState("")
+    // Edição completa: campos que antes só a empresa preenchia.
+    const [limiteCurriculos, setLimiteCurriculos] = useState("")
+    const [cargaTexto, setCargaTexto] = useState("")
 
     // Carga horária estruturada
     const [cargaTipo, setCargaTipo] = useState("horario_comercial")
@@ -144,14 +171,14 @@ export function VagaModal({ open, onOpenChange, onSuccess, vaga }: VagaModalProp
                 setRequisitos(vaga.requisitos || "")
                 setSalario(vaga.salario || "")
                 setBeneficios(vaga.beneficios || "")
-                setTipoContrato(vaga.tipo_contrato || "clt")
+                setTipoContrato(vaga.tipo_contrato || "")
                 setLocal(vaga.local || "")
                 setTotalVagas(vaga.total_vagas.toString())
                 setStatus(vaga.status)
                 setFaixaEtaria(vaga.faixa_etaria || "")
                 setLocalEntrevista(vaga.local_entrevista || "na_empresa")
-                setEnderecoEntrevista((vaga as any).endereco_entrevista || "")
-                setTipoSelecao(vaga.tipo_selecao || "presencial")
+                setEnderecoEntrevista(vaga.endereco_entrevista || "")
+                setTipoSelecao(vaga.tipo_selecao || "")
                 setExpansiva(vaga.expansiva || false)
                 setEmailContatoEmpresa(vaga.email_contato_empresa || "")
                 setTelefoneResponsavel(vaga.telefone_responsavel || "")
@@ -160,10 +187,12 @@ export function VagaModal({ open, onOpenChange, onSuccess, vaga }: VagaModalProp
                 setUnidadeDestino(vaga.unidade_destino || "")
                 setUnidadeTratamento(vaga.unidade_tratamento || "")
                 setTratamentoOriginal(vaga.unidade_tratamento ?? null)
-                setSetoresMarcados((vaga as any).setor || [])
+                setSetoresMarcados(vaga.setor || [])
                 setPcdVaga(vaga.pcd_vaga || false)
                 setPcdTipo(vaga.pcd_tipo || "")
                 setPcdHomologado(vaga.pcd_homologado || false)
+                setLimiteCurriculos(vaga.limite_curriculos ? String(vaga.limite_curriculos) : "")
+                setCargaTexto(vaga.carga_horaria || "")
                 const p = parseCargaHoraria(vaga.carga_horaria || "")
                 setCargaTipo(p.tipo)
                 setCargaHoras(p.horas)
@@ -191,6 +220,7 @@ export function VagaModal({ open, onOpenChange, onSuccess, vaga }: VagaModalProp
         setTelefoneResponsavel(""); setEscolaridadeMinima(""); setUnidadeDestino(""); setSetoresMarcados([])
         setUnidadeTratamento(""); setTratamentoOriginal(null); errosUnidades.zerar()
         setDataSelecaoPrevista("")
+        setLimiteCurriculos(""); setCargaTexto("")
         setPcdVaga(false); setPcdTipo(""); setPcdHomologado(false)
         setCargaTipo("horario_comercial"); setCargaHoras(""); setCargaEscalaT("")
         setCargaEscalaF(""); setCargaDias("Seg à Sex"); setCargaTrabSabado(false); setCargaSabadoAte("12:00")
@@ -282,8 +312,11 @@ export function VagaModal({ open, onOpenChange, onSuccess, vaga }: VagaModalProp
     }
 
     const canEdit = hasPermission("empreg_vagas", "update") || hasPermission("empreg_vagas", "create")
-    // Campos preenchidos pela empresa — CUCA não edita
-    const camposEmpresaReadOnly = !!vaga
+    // Edição completa: quem tem a permissão própria (e o "editar" de vagas, que é o que o banco exige)
+    // altera também os campos preenchidos pela empresa. Developer passa direto pelo hasPermission.
+    const podeEditarCompleto = !!vaga && hasPermission("empreg_vagas", "update") && hasPermission(EPM_EDICAO_COMPLETA.vaga, "read")
+    // Campos preenchidos pela empresa — sem a edição completa, CUCA não edita
+    const camposEmpresaReadOnly = !!vaga && !podeEditarCompleto
 
     const handleSaveStatus = async () => {
         if (!vaga) return
@@ -302,12 +335,72 @@ export function VagaModal({ open, onOpenChange, onSuccess, vaga }: VagaModalProp
             setErro("Selecione pelo menos uma área da vaga. Este campo é obrigatório.")
             return
         }
+        if (podeEditarCompleto && (!empresaId || !titulo.trim() || !descricao.trim())) {
+            setErro("Empresa, título e descrição da vaga não podem ficar vazios.")
+            return
+        }
         setErro("")
         setLoading(true)
         try {
+            // Endereço da entrevista e PCD ficam nos controles da Rede CUCA; vão só se mudaram.
+            const original: Record<string, string | number | boolean | null> = {
+                endereco_entrevista: localEntrevista === "na_empresa" ? (vaga.endereco_entrevista ?? null) : null,
+                pcd_vaga: vaga.pcd_vaga ?? false,
+                pcd_tipo: vaga.pcd_tipo ?? null,
+                pcd_homologado: vaga.pcd_homologado ?? false,
+            }
+            const atual: Record<string, string | number | boolean | null> = {
+                // O campo só aparece com entrevista "na empresa"; fora disso não mexe no endereço.
+                endereco_entrevista: localEntrevista === "na_empresa" ? enderecoEntrevista : null,
+                pcd_vaga: pcdVaga,
+                pcd_tipo: pcdVaga ? pcdTipo : null,
+                pcd_homologado: pcdVaga ? pcdHomologado : false,
+            }
+            if (podeEditarCompleto) {
+                Object.assign(original, {
+                    empresa_id: vaga.empresa_id,
+                    titulo: vaga.titulo,
+                    descricao: vaga.descricao,
+                    requisitos: vaga.requisitos,
+                    tipo_contrato: vaga.tipo_contrato,
+                    salario: vaga.salario,
+                    total_vagas: vaga.total_vagas,
+                    faixa_etaria: vaga.faixa_etaria,
+                    carga_horaria: vaga.carga_horaria,
+                    local: vaga.local,
+                    data_selecao_prevista: vaga.data_selecao_prevista,
+                    escolaridade_minima: vaga.escolaridade_minima,
+                    beneficios: vaga.beneficios,
+                    limite_curriculos: vaga.limite_curriculos,
+                    tipo_selecao: vaga.tipo_selecao,
+                    // O formulário abre com "na_empresa" quando o banco está vazio: mesmo ponto de partida.
+                    local_entrevista: vaga.local_entrevista || "na_empresa",
+                })
+                Object.assign(atual, {
+                    empresa_id: empresaId,
+                    titulo,
+                    descricao,
+                    requisitos,
+                    tipo_contrato: tipoContrato,
+                    salario,
+                    total_vagas: inteiroOuNull(totalVagas) ?? 1,
+                    faixa_etaria: faixaEtaria,
+                    carga_horaria: cargaTexto,
+                    local,
+                    data_selecao_prevista: dataSelecaoPrevista,
+                    escolaridade_minima: escolaridadeMinima,
+                    beneficios,
+                    limite_curriculos: inteiroOuNull(limiteCurriculos),
+                    tipo_selecao: tipoSelecao,
+                    local_entrevista: localEntrevista,
+                })
+            }
+            const alterados = camposAlterados(original, atual)
+
             // S-EMP-GES-13: não grava mais unidade_cuca daqui; o banco copia o nome da Unidade de
             // Tratamento quando ela é escolhida ou trocada. Vaga antiga sem unidade não envia o campo.
-            const { error } = await supabase.from('vagas').update({
+            const { data: salvas, error } = await supabase.from('vagas').update({
+                ...alterados,
                 status,
                 ...(unidadeTratamento ? { unidade_tratamento: unidadeTratamento } : {}),
                 unidade_destino: unidadeDestino,
@@ -316,8 +409,10 @@ export function VagaModal({ open, onOpenChange, onSuccess, vaga }: VagaModalProp
                 email_contato_empresa: emailContatoEmpresa || null,
                 telefone_responsavel: telefoneResponsavel || null,
                 data_abertura: status === 'aberta' ? new Date().toISOString() : undefined,
-            }).eq('id', vaga.id)
+            }).eq('id', vaga.id).select('id')
             if (error) throw error
+            // RLS sem permissão não dá erro: só não altera nenhuma linha.
+            if (!salvas || salvas.length === 0) throw new Error("A vaga não foi salva: seu perfil não tem permissão para editar vagas.")
             onSuccess()
             onOpenChange(false)
         } catch (error: unknown) {
@@ -335,7 +430,9 @@ export function VagaModal({ open, onOpenChange, onSuccess, vaga }: VagaModalProp
                     <DialogTitle>{vaga ? `Vaga: ${titulo || "—"}` : "Cadastrar Nova Vaga"}</DialogTitle>
                     <DialogDescription>
                         {vaga
-                            ? "As informações da vaga foram preenchidas pela empresa. O CUCA pode alterar status, unidade e divulgação."
+                            ? podeEditarCompleto
+                                ? "Você tem a edição completa: pode alterar todos os campos da vaga, inclusive os preenchidos pela empresa."
+                                : "As informações da vaga foram preenchidas pela empresa. O CUCA pode alterar status, unidade e divulgação."
                             : "Preencha os detalhes da oportunidade de emprego ou estágio."}
                     </DialogDescription>
                 </DialogHeader>
@@ -353,6 +450,13 @@ export function VagaModal({ open, onOpenChange, onSuccess, vaga }: VagaModalProp
                             </div>
                         )}
 
+                        {podeEditarCompleto && (
+                            <div className="flex items-start gap-2 text-sm text-sky-700 dark:text-sky-300 bg-sky-500/10 border border-sky-500/30 rounded-lg p-3">
+                                <AlertCircle className="h-4 w-4 mt-0.5 shrink-0" />
+                                <span>Os dados abaixo foram preenchidos pela empresa. Ao salvar, só os campos que você alterar são gravados.</span>
+                            </div>
+                        )}
+
                         {/* Empresa */}
                         <div className="grid gap-4">
                             <div className="space-y-2">
@@ -363,6 +467,10 @@ export function VagaModal({ open, onOpenChange, onSuccess, vaga }: VagaModalProp
                                     <Select value={empresaId} onValueChange={setEmpresaId}>
                                         <SelectTrigger className="w-full max-md:h-11"><SelectValue placeholder="Selecione a empresa" /></SelectTrigger>
                                         <SelectContent>
+                                            {/* Empresa inativa não vem na lista; a atual continua aparecendo. */}
+                                            {empresaId && !empresas.some(e => e.id === empresaId) && (
+                                                <SelectItem value={empresaId}>Empresa atual (inativa)</SelectItem>
+                                            )}
                                             {empresas.map(e => <SelectItem key={e.id} value={e.id}>{e.nome} - {e.cnpj}</SelectItem>)}
                                         </SelectContent>
                                     </Select>
@@ -408,17 +516,15 @@ export function VagaModal({ open, onOpenChange, onSuccess, vaga }: VagaModalProp
                                 <div className="space-y-2">
                                     <Label>Tipo de Contrato</Label>
                                     {camposEmpresaReadOnly ? (
-                                        <p className="text-sm font-medium px-3 py-2 bg-muted rounded-md">{tipoContrato}</p>
+                                        <p className="text-sm font-medium px-3 py-2 bg-muted rounded-md">{tipoContrato || "—"}</p>
                                     ) : (
                                         <Select value={tipoContrato} onValueChange={setTipoContrato}>
                                             <SelectTrigger><SelectValue placeholder="Tipo de contrato" /></SelectTrigger>
                                             <SelectContent>
-                                                <SelectItem value="clt">CLT</SelectItem>
-                                                <SelectItem value="estagio">Estágio</SelectItem>
-                                                <SelectItem value="aprendiz">Jovem Aprendiz</SelectItem>
-                                                <SelectItem value="pj">PJ / Freelancer</SelectItem>
-                                                <SelectItem value="temporario">Temporário</SelectItem>
-                                                <SelectItem value="autonomo">Autônomo</SelectItem>
+                                                {/* Valor gravado por outro formulário (ex.: "CLT") continua aparecendo. */}
+                                                {opcoesComAtual(TIPOS_CONTRATO_MODAL.map(t => t.value), tipoContrato).map(v => (
+                                                    <SelectItem key={v} value={v}>{TIPOS_CONTRATO_MODAL.find(t => t.value === v)?.label ?? v}</SelectItem>
+                                                ))}
                                             </SelectContent>
                                         </Select>
                                     )}
@@ -434,7 +540,7 @@ export function VagaModal({ open, onOpenChange, onSuccess, vaga }: VagaModalProp
                             </div>
                             <div className="space-y-2">
                                 <Label>Faixa Etária *</Label>
-                                <Select value={faixaEtaria} onValueChange={setFaixaEtaria}>
+                                <Select value={faixaEtaria} onValueChange={setFaixaEtaria} disabled={camposEmpresaReadOnly}>
                                     <SelectTrigger className={!faixaEtaria ? "border-amber-500/60" : ""}><SelectValue placeholder="Selecione a faixa etária..." /></SelectTrigger>
                                     <SelectContent>
                                         <SelectItem value="A partir de 14 anos">A partir de 14 anos</SelectItem>
@@ -447,6 +553,9 @@ export function VagaModal({ open, onOpenChange, onSuccess, vaga }: VagaModalProp
                                     <Label>Carga Horária</Label>
                                     {camposEmpresaReadOnly ? (
                                         <p className="text-sm font-medium px-3 py-2 bg-muted rounded-md">{vaga?.carga_horaria || "—"}</p>
+                                    ) : vaga ? (
+                                        // Edição: texto livre, para não reescrever o que a empresa digitou.
+                                        <Input value={cargaTexto} onChange={e => setCargaTexto(e.target.value)} placeholder="Ex: 8h/dia | Seg à Sex" />
                                     ) : (
                                         <div className="space-y-2">
                                             <div className="flex gap-2">
@@ -485,16 +594,63 @@ export function VagaModal({ open, onOpenChange, onSuccess, vaga }: VagaModalProp
                                 criação (`!vaga`); vaga já existente é só leitura aqui, igual aos
                                 demais campos preenchidos pela empresa. */}
                             <div className="space-y-2">
-                                <Label>Data prevista da seleção {!camposEmpresaReadOnly && "*"}</Label>
+                                <Label>Data prevista da seleção {!vaga && "*"}</Label>
                                 <Input
                                     type="date"
-                                    min={!camposEmpresaReadOnly ? hojeBrasilISO() : undefined}
+                                    min={!vaga ? hojeBrasilISO() : undefined}
                                     value={dataSelecaoPrevista}
                                     readOnly={camposEmpresaReadOnly}
                                     onChange={e => setDataSelecaoPrevista(e.target.value)}
                                     className={camposEmpresaReadOnly ? "bg-muted" : ""}
                                 />
                             </div>
+
+                            {/* Demais campos do formulário da empresa — aparecem na vaga já cadastrada;
+                                editáveis só com a edição completa. */}
+                            {vaga && (
+                                <>
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                                        <div className="space-y-2">
+                                            <Label>Escolaridade Mínima</Label>
+                                            <Select value={escolaridadeMinima || SEM_ESCOLARIDADE} onValueChange={v => setEscolaridadeMinima(v === SEM_ESCOLARIDADE ? "" : v)} disabled={camposEmpresaReadOnly}>
+                                                <SelectTrigger><SelectValue /></SelectTrigger>
+                                                <SelectContent>
+                                                    <SelectItem value={SEM_ESCOLARIDADE}>Não exigida</SelectItem>
+                                                    {opcoesComAtual(ESCOLARIDADES, escolaridadeMinima).map(e => <SelectItem key={e} value={e}>{e}</SelectItem>)}
+                                                </SelectContent>
+                                            </Select>
+                                        </div>
+                                        <div className="space-y-2">
+                                            <Label>Quantos currículos a empresa quer analisar</Label>
+                                            <Input type="number" min="1" value={limiteCurriculos} readOnly={camposEmpresaReadOnly} onChange={e => setLimiteCurriculos(e.target.value)} placeholder="Em branco = sem limite" className={camposEmpresaReadOnly ? "bg-muted" : ""} />
+                                        </div>
+                                    </div>
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                                        <div className="space-y-2">
+                                            <Label>Tipo de Processo Seletivo</Label>
+                                            <Select value={tipoSelecao} onValueChange={setTipoSelecao} disabled={camposEmpresaReadOnly}>
+                                                <SelectTrigger><SelectValue placeholder="Não informado" /></SelectTrigger>
+                                                <SelectContent>
+                                                    {opcoesComAtual(Object.keys(TIPOS_SELECAO), tipoSelecao).map(v => <SelectItem key={v} value={v}>{TIPOS_SELECAO[v] ?? v}</SelectItem>)}
+                                                </SelectContent>
+                                            </Select>
+                                        </div>
+                                        <div className="space-y-2">
+                                            <Label>Local da Entrevista</Label>
+                                            <Select value={localEntrevista} onValueChange={setLocalEntrevista} disabled={camposEmpresaReadOnly}>
+                                                <SelectTrigger><SelectValue placeholder="Não informado" /></SelectTrigger>
+                                                <SelectContent>
+                                                    {opcoesComAtual(Object.keys(LOCAIS_ENTREVISTA), localEntrevista).map(v => <SelectItem key={v} value={v}>{LOCAIS_ENTREVISTA[v] ?? v}</SelectItem>)}
+                                                </SelectContent>
+                                            </Select>
+                                        </div>
+                                    </div>
+                                    <div className="space-y-2">
+                                        <Label>Benefícios</Label>
+                                        <Textarea value={beneficios} readOnly={camposEmpresaReadOnly} onChange={e => setBeneficios(e.target.value)} placeholder="Ex: Vale Transporte, Vale Refeição" />
+                                    </div>
+                                </>
+                            )}
                         </div>
 
                         {/* Status + Área + Expansiva — editável pela CUCA (as unidades ficam no topo, S-EMP-GES-13) */}
@@ -625,11 +781,11 @@ export function VagaModal({ open, onOpenChange, onSuccess, vaga }: VagaModalProp
                             {canEdit && (
                                 <Button
                                     className="bg-cuca-blue hover:bg-sky-800 text-white"
-                                    onClick={camposEmpresaReadOnly ? handleSaveStatus : handleSave}
-                                    disabled={loading || (!camposEmpresaReadOnly && (!empresaId || !titulo || !descricao || !dataSelecaoPrevista)) || setoresMarcados.length === 0}
+                                    onClick={vaga ? handleSaveStatus : handleSave}
+                                    disabled={loading || (!vaga && (!empresaId || !titulo || !descricao || !dataSelecaoPrevista)) || setoresMarcados.length === 0}
                                 >
                                     {loading ? <Loader2 className="h-4 w-4 animate-spin mr-2" /> : <Save className="h-4 w-4 mr-2" />}
-                                    {camposEmpresaReadOnly ? "Salvar Alterações" : "Salvar Vaga"}
+                                    {vaga ? "Salvar Alterações" : "Salvar Vaga"}
                                 </Button>
                             )}
                         </DialogFooter>

@@ -18,6 +18,9 @@ import toast from "react-hot-toast"
 import { dataMinimaSelecaoEvento, validarDatasSelecaoEvento } from "@/lib/empregabilidade/data-selecao-evento"
 import { CamposUnidadesVaga, useErrosUnidades } from "@/components/empregabilidade/campos-unidades-vaga"
 import { temErros, validarUnidadesVaga } from "@/lib/empregabilidade/unidades-vaga"
+import { useUser } from "@/lib/auth/user-provider"
+import { EPM_EDICAO_COMPLETA } from "@/lib/rbac/catalogo-empregabilidade-gestao"
+import { camposAlterados, tituloSelecao } from "@/lib/empregabilidade/edicao-completa-vaga"
 
 interface SelecaoModalProps {
     open: boolean
@@ -37,6 +40,10 @@ function cargoVazio(): CargoLinha {
 
 export function SelecaoModal({ open, onOpenChange, onSuccess, selecao }: SelecaoModalProps) {
     const supabase = createClient()
+    const { hasPermission } = useUser()
+    // Edição completa: empresa e contato do responsável, além do que a edição normal já altera.
+    // Exige também o "editar" de vagas, que é o que o banco cobra para salvar. Developer passa direto.
+    const podeEditarCompleto = !!selecao && hasPermission("empreg_vagas", "update") && hasPermission(EPM_EDICAO_COMPLETA.selecao, "read")
     const [loading, setLoading] = useState(false)
     const [fetching, setFetching] = useState(false)
     const [erro, setErro] = useState("")
@@ -57,6 +64,8 @@ export function SelecaoModal({ open, onOpenChange, onSuccess, selecao }: Selecao
     const [datasSelecao, setDatasSelecao] = useState<DataHora[]>([{ data: "", hora: "08:00" }])
     const [observacoesSelecao, setObservacoesSelecao] = useState("")
     const [localEntrevista, setLocalEntrevista] = useState("")
+    const [emailResponsavel, setEmailResponsavel] = useState("")
+    const [telefoneResponsavel, setTelefoneResponsavel] = useState("")
 
     useEffect(() => {
         if (!open) return
@@ -90,6 +99,8 @@ export function SelecaoModal({ open, onOpenChange, onSuccess, selecao }: Selecao
             )
             setObservacoesSelecao(selecao.observacoes_selecao || "")
             setLocalEntrevista(selecao.local_entrevista || "")
+            setEmailResponsavel(selecao.email_responsavel || "")
+            setTelefoneResponsavel(selecao.telefone_responsavel || "")
         } else {
             setEmpresaId("")
             setUnidadeTratamento("")
@@ -100,6 +111,8 @@ export function SelecaoModal({ open, onOpenChange, onSuccess, selecao }: Selecao
             setDatasSelecao([{ data: "", hora: "08:00" }])
             setObservacoesSelecao("")
             setLocalEntrevista("")
+            setEmailResponsavel("")
+            setTelefoneResponsavel("")
         }
         setErro("")
         errosUnidades.zerar()
@@ -141,8 +154,24 @@ export function SelecaoModal({ open, onOpenChange, onSuccess, selecao }: Selecao
         setLoading(true)
         try {
             if (selecao) {
+                // Edição completa: empresa (o título automático acompanha) e contato do responsável,
+                // só o que mudou. O e-mail também alimenta email_contato_empresa, como na criação.
+                const extras: Record<string, string | number | boolean | null> = {}
+                if (podeEditarCompleto) {
+                    const alterados = camposAlterados(
+                        { empresa_id: selecao.empresa_id, email_responsavel: selecao.email_responsavel, telefone_responsavel: (selecao.telefone_responsavel || "").replace(/\D/g, "") },
+                        { empresa_id: empresaId, email_responsavel: emailResponsavel, telefone_responsavel: telefoneResponsavel.replace(/\D/g, "") },
+                    )
+                    Object.assign(extras, alterados)
+                    if ("email_responsavel" in alterados) extras.email_contato_empresa = alterados.email_responsavel
+                    if ("empresa_id" in alterados) {
+                        const emp = empresas.find(e => e.id === empresaId)
+                        if (emp) extras.titulo = tituloSelecao(emp.nome_fantasia || emp.nome)
+                    }
+                }
                 // Edição: PATCH direto via supabase client (campos editáveis do selecao_evento)
-                const { error } = await supabase.from("vagas").update({
+                const { data: salvas, error } = await supabase.from("vagas").update({
+                    ...extras,
                     // unidade_cuca recebe o nome da Unidade de Tratamento pelo gatilho do banco.
                     ...(unidadeTratamento ? { unidade_tratamento: unidadeTratamento } : {}),
                     unidade_destino: unidadeDestino,
@@ -154,8 +183,10 @@ export function SelecaoModal({ open, onOpenChange, onSuccess, selecao }: Selecao
                     descricao: cargosValidos.map(c => `${c.titulo}${c.quantidade ? ` (${c.quantidade})` : ""}`).join(", "),
                     observacoes_selecao: observacoesSelecao || null,
                     local_entrevista: localEntrevista || null,
-                }).eq("id", selecao.id)
+                }).eq("id", selecao.id).select("id")
                 if (error) throw error
+                // RLS sem permissão não dá erro: só não altera nenhuma linha.
+                if (!salvas || salvas.length === 0) throw new Error("A seleção não foi salva: seu perfil não tem permissão para editar vagas.")
                 toast.success("Seleção atualizada.")
             } else {
                 // Criação via endpoint dedicado
@@ -178,8 +209,8 @@ export function SelecaoModal({ open, onOpenChange, onSuccess, selecao }: Selecao
             }
             onSuccess()
             onOpenChange(false)
-        } catch (err: any) {
-            setErro(err.message || "Erro desconhecido")
+        } catch (err: unknown) {
+            setErro((err instanceof Error && err.message) || "Erro desconhecido")
         } finally {
             setLoading(false)
         }
@@ -212,7 +243,7 @@ export function SelecaoModal({ open, onOpenChange, onSuccess, selecao }: Selecao
                         {/* Empresa */}
                         <div className="space-y-1">
                             <Label>Empresa <span className="text-destructive">*</span></Label>
-                            {isEdit ? (
+                            {isEdit && !podeEditarCompleto ? (
                                 <p className="text-sm font-medium text-muted-foreground px-3 py-2 border rounded-md bg-muted/30">
                                     {empresas.find(e => e.id === empresaId)?.nome_fantasia ||
                                         empresas.find(e => e.id === empresaId)?.nome ||
@@ -222,6 +253,10 @@ export function SelecaoModal({ open, onOpenChange, onSuccess, selecao }: Selecao
                                 <Select value={empresaId} onValueChange={setEmpresaId}>
                                     <SelectTrigger><SelectValue placeholder="Selecione a empresa" /></SelectTrigger>
                                     <SelectContent>
+                                        {/* Empresa inativa não vem na lista; a atual continua aparecendo. */}
+                                        {empresaId && !empresas.some(e => e.id === empresaId) && (
+                                            <SelectItem value={empresaId}>Empresa atual (inativa)</SelectItem>
+                                        )}
                                         {empresas.map(e => (
                                             <SelectItem key={e.id} value={e.id}>
                                                 {e.nome_fantasia || e.nome}
@@ -367,6 +402,20 @@ export function SelecaoModal({ open, onOpenChange, onSuccess, selecao }: Selecao
                                 onChange={e => setLocalEntrevista(e.target.value)}
                             />
                         </div>
+
+                        {/* Contato do responsável — só na edição completa */}
+                        {podeEditarCompleto && (
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                <div className="space-y-1">
+                                    <Label>E-mail do responsável</Label>
+                                    <Input type="email" placeholder="rh@empresa.com.br" value={emailResponsavel} onChange={e => setEmailResponsavel(e.target.value)} />
+                                </div>
+                                <div className="space-y-1">
+                                    <Label>Telefone do responsável</Label>
+                                    <Input type="tel" placeholder="(85) 99999-9999" value={telefoneResponsavel} onChange={e => setTelefoneResponsavel(e.target.value)} />
+                                </div>
+                            </div>
+                        )}
 
                         {/* Observações (AC2) */}
                         <div className="space-y-1">

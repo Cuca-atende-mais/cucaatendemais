@@ -115,6 +115,7 @@ export type Vaga = {
     status: string
     faixa_etaria: string | null
     local_entrevista: string | null
+    endereco_entrevista?: string | null
     tipo_selecao: string | null
     expansiva: boolean
     email_contato_empresa: string | null
