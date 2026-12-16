@@ -29,6 +29,7 @@ import { SeloSemResposta, useDiasSemResposta } from "@/components/empregabilidad
 import { hojeBrasilISO } from "@/lib/empregabilidade/data-selecao-prevista"
 import { escolherDataSelecao, formatarDataHoraSelecao } from "@/lib/empregabilidade/unidades-vaga"
 import { buscarLiberadoPor, textoLiberadaEm } from "@/lib/empregabilidade/liberado-por"
+import { contarCandidaturasPorVaga } from "@/lib/empregabilidade/contar-candidaturas"
 
 export const SELECOES_KEY = ["empregabilidade", "selecoes"] as const
 
@@ -94,14 +95,15 @@ export default function SelecoesPage() {
             const unidadesMap: Record<string, string> = {}
             for (const u of uds ?? []) unidadesMap[u.id] = u.nome
 
-            const confirmadosCount: Record<string, number> = {}
+            // S-EMP-GES-14: total real de candidaturas, contado no banco (sem o corte de 1.000 linhas do PostgREST)
+            let confirmadosCount: Record<string, number> = {}
             let liberadoPor = new Map<string, string>()
             if (selecoes.length > 0) {
-                const [{ data: cands }, mapa] = await Promise.all([
-                    supabase.from("candidaturas").select("vaga_id").in("vaga_id", selecoes.map(v => v.id)),
+                const [contagem, mapa] = await Promise.all([
+                    contarCandidaturasPorVaga(supabase, selecoes.map(v => v.id)),
                     buscarLiberadoPor(supabase, selecoes),
                 ])
-                for (const c of cands ?? []) confirmadosCount[c.vaga_id] = (confirmadosCount[c.vaga_id] || 0) + 1
+                confirmadosCount = contagem
                 liberadoPor = mapa
             }
 

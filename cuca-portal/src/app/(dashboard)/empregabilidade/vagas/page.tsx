@@ -30,6 +30,7 @@ import { SeloSemResposta, useDiasSemResposta } from "@/components/empregabilidad
 import { VAGAS_KEY } from "@/hooks/queries/use-vagas"
 import { formatarDataISO } from "@/lib/empregabilidade/unidades-vaga"
 import { buscarLiberadoPor, textoLiberadaEm } from "@/lib/empregabilidade/liberado-por"
+import { contarCandidaturasPorVaga } from "@/lib/empregabilidade/contar-candidaturas"
 
 function getStatusBadge(status: string) {
     switch (status) {
@@ -123,17 +124,15 @@ export default function VagasPage() {
                 )
             }
 
-            // Contagem de candidaturas + quem liberou (S-EMP-GES-13)
-            const candidaturasCount: Record<string, number> = {}
+            // Contagem de candidaturas (S-EMP-GES-14: total real, contado no banco, sem o corte de 1.000 linhas) + quem liberou (S-EMP-GES-13)
+            let candidaturasCount: Record<string, number> = {}
             let liberadoPor = new Map<string, string>()
             if (filtered.length > 0) {
-                const [{ data: cands }, mapa] = await Promise.all([
-                    supabase.from("candidaturas").select("vaga_id").in("vaga_id", filtered.map(v => v.id)),
+                const [contagem, mapa] = await Promise.all([
+                    contarCandidaturasPorVaga(supabase, filtered.map(v => v.id)),
                     buscarLiberadoPor(supabase, filtered),
                 ])
-                for (const c of cands ?? []) {
-                    candidaturasCount[c.vaga_id] = (candidaturasCount[c.vaga_id] || 0) + 1
-                }
+                candidaturasCount = contagem
                 liberadoPor = mapa
             }
 
