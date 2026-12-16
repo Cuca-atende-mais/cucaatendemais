@@ -50,8 +50,9 @@ export default function EmpregabilidadeDashboard() {
 
     useEffect(() => {
         fetch("/api/empregabilidade/analytics")
-            .then(r => r.json())
-            .then(d => { setData(d); setLoading(false) })
+            // S-EMP-GES-15 (AC7): resposta de erro (500/401) não vira "dados" — mostra "Erro ao carregar analytics."
+            .then(r => (r.ok ? r.json() : null))
+            .then(d => { setData(d && !d.error ? d : null); setLoading(false) })
             .catch(() => setLoading(false))
     }, [])
 
