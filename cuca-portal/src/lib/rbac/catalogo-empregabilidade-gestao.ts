@@ -36,6 +36,18 @@ export const EPM_EDICAO_COMPLETA = {
     selecao: "epm_selecao_editar_completa",
 } as const
 
+// S-EMP-FLY-01 (AC6): gerador de flyers de vagas e seleções. Além da permissão, o banco só deixa mexer
+// no flyer de vaga que a própria pessoa liberou (D22); contas Developer passam sempre.
+export const EPM_FLYER = {
+    ver: "epm_flyer_ver",
+    criar: "epm_flyer_criar",
+    ajustar: "epm_flyer_ajustar",
+    finalizar: "epm_flyer_finalizar",
+    exportar: "epm_flyer_exportar",
+    excluir: "epm_flyer_excluir",
+    historicoVer: "epm_flyer_historico_ver",
+} as const
+
 export const GRUPOS_EMPREGABILIDADE_GESTAO: GrupoPermissao[] = [
     {
         category: "Empregabilidade — Feedback das empresas",
@@ -69,6 +81,18 @@ export const GRUPOS_EMPREGABILIDADE_GESTAO: GrupoPermissao[] = [
         modules: [
             { id: EPM_EDICAO_COMPLETA.vaga, label: "Editar todos os campos da vaga, inclusive os preenchidos pela empresa (exige também Gestão de Vagas: editar)", acoes: ACAO_UNICA },
             { id: EPM_EDICAO_COMPLETA.selecao, label: "Editar todos os campos da seleção, inclusive empresa e contato do responsável (exige também Gestão de Vagas: editar)", acoes: ACAO_UNICA },
+        ],
+    },
+    {
+        category: "Empregabilidade — Flyers",
+        modules: [
+            { id: EPM_FLYER.ver, label: "Ver a lista de flyers e abrir um flyer, sem alterar (só das vagas e seleções que a pessoa liberou)", acoes: ACAO_UNICA },
+            { id: EPM_FLYER.criar, label: "Criar flyer a partir de uma vaga ou seleção aberta (inclui a primeira geração do texto pela IA)", acoes: ACAO_UNICA },
+            { id: EPM_FLYER.ajustar, label: "Pedir ajuste do texto à IA e enviar ou remover a logo da empresa", acoes: ACAO_UNICA },
+            { id: EPM_FLYER.finalizar, label: "Gerar final (gera os 2 PNGs)", acoes: ACAO_UNICA },
+            { id: EPM_FLYER.exportar, label: "Baixar os PNGs de um flyer final", acoes: ACAO_UNICA },
+            { id: EPM_FLYER.excluir, label: "Excluir flyer", acoes: ACAO_UNICA },
+            { id: EPM_FLYER.historicoVer, label: "Ver o registro de ações do flyer", acoes: ACAO_UNICA },
         ],
     },
 ]
