@@ -2,9 +2,10 @@ import { NextResponse, type NextRequest } from "next/server"
 import { isDeveloperEmail } from "@/lib/auth/developers"
 import { nomeEmpresaInicial } from "@/lib/empregabilidade/flyer/dados-vaga"
 import { gerarCopy } from "@/lib/empregabilidade/flyer/ia"
-import { lerConfigFlyer, lerVagaFlyer } from "@/lib/empregabilidade/flyer/leituras-servidor"
+import { lerConfigFlyer, lerResumosVagas, lerVagaFlyer } from "@/lib/empregabilidade/flyer/leituras-servidor"
 import { PROMPT_VERSAO } from "@/lib/empregabilidade/flyer/prompt"
 import { erroDaFuncao, erroFlyer, limiteDiarioAtingido, MSG_IA_FALHOU, UUID_FLYER } from "@/lib/empregabilidade/flyer/regras-rotas"
+import type { FlyerDaLista } from "@/lib/empregabilidade/flyer/tela"
 import { exigirPermissao } from "@/lib/rbac/exigir-permissao-servidor"
 import { createAdminClient } from "@/lib/supabase/admin"
 
@@ -13,6 +14,37 @@ import { createAdminClient } from "@/lib/supabase/admin"
 
 export const runtime = "nodejs"
 export const dynamic = "force-dynamic"
+
+const PAGINA = 1000
+
+// S-EMP-FLY-03 (AC2, AC14): lista. Os flyers vêm pela sessão (a RLS aplica `epm_flyer_ver` e o dono da vaga, D22);
+// o admin só completa número, título e tipo das vagas desses flyers.
+export async function GET() {
+    const permissao = await exigirPermissao("epm_flyer_ver")
+    if (!permissao.ok) return permissao.resposta
+
+    try {
+        const linhas: (Omit<FlyerDaLista, "vaga"> & { vaga_id: string })[] = []
+        for (let inicio = 0; ; inicio += PAGINA) {
+            const { data, error } = await permissao.supabase
+                .from("empregabilidade_flyers")
+                .select("id, vaga_id, status, nome_empresa:conteudo->>nome_empresa, criado_por_nome, criado_em, finalizado_por_nome, finalizado_em")
+                .is("excluido_em", null)
+                .order("criado_em", { ascending: false })
+                .order("id")
+                .range(inicio, inicio + PAGINA - 1)
+            if (error) throw new Error(`Falha ao ler os flyers: ${error.message}`)
+            linhas.push(...((data ?? []) as unknown as typeof linhas))
+            if (!data || data.length < PAGINA) break
+        }
+        const vagas = linhas.length > 0 ? await lerResumosVagas(createAdminClient(), linhas.map(l => l.vaga_id)) : new Map()
+        const flyers: FlyerDaLista[] = linhas.map(({ vaga_id, ...l }) => ({ ...l, vaga: vagas.get(vaga_id) ?? null }))
+        return NextResponse.json({ flyers }, { headers: { "Cache-Control": "no-store" } })
+    } catch (e) {
+        console.error("[flyer/lista] falha:", e)
+        return erroFlyer("Não foi possível carregar os flyers.", 500)
+    }
+}
 
 export async function POST(request: NextRequest) {
     const permissao = await exigirPermissao("epm_flyer_criar")

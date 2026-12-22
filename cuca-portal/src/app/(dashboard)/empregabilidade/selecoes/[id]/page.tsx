@@ -30,6 +30,7 @@ import toast from "react-hot-toast"
 import { SelecaoModal } from "@/components/empregabilidade/selecao-modal"
 import { useUser } from "@/lib/auth/user-provider"
 import { mascaraTelefone } from "@/lib/utils"
+import { BotaoGerarFlyer } from "@/components/empregabilidade/flyers/botao-gerar-flyer"
 import { QuadroUnidadesVaga } from "@/components/empregabilidade/quadro-unidades-vaga"
 
 const STATUS_CANDIDATO = [
@@ -244,6 +245,7 @@ export default function SelecaoDetalhePage() {
                                         #{vaga.numero_vaga}
                                     </span>
                                 )}
+                                <BotaoGerarFlyer vaga={vaga} className="w-full sm:w-auto h-11 md:h-7 text-xs" />
                             </div>
                             <div className="flex items-center gap-1.5 text-sm text-muted-foreground">
                                 <Building2 className="h-3.5 w-3.5" />

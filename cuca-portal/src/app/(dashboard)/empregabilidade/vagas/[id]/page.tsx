@@ -26,6 +26,7 @@ import { mascaraTelefone, limparTelefone } from "@/lib/utils"
 import { NIVEIS_ESCOLARIDADE } from "@/constants/empregabilidade"
 import { talentosAprovadosNaVaga, textoContadores, type ContadoresSelecoes } from "@/lib/empregabilidade/contadores-selecoes"
 import { useContadoresSelecoes } from "@/lib/empregabilidade/use-contadores-selecoes"
+import { BotaoGerarFlyer } from "@/components/empregabilidade/flyers/botao-gerar-flyer"
 import { QuadroUnidadesVaga } from "@/components/empregabilidade/quadro-unidades-vaga"
 
 function formatarExperiencia(meses: number | null | undefined): string {
@@ -524,6 +525,7 @@ export default function VagaDetalhesPage() {
                                     <MessageSquare className="h-3 w-3 mr-1" />
                                     Solicitar Feedback da Empresa
                                 </Button>
+                                {vaga && <BotaoGerarFlyer vaga={vaga} className="w-full sm:w-auto h-11 md:h-7 text-xs" />}
                             </div>
                             {empresaNome && (
                                 <div className="flex items-center gap-1.5 text-sm text-muted-foreground">
