@@ -5,6 +5,12 @@ const nextConfig: NextConfig = {
   output: "standalone",
   compress: false, // Traefik (EasyPanel) comprime — evitar dupla compressão
 
+  // S-EMP-FLY-02 (AC11): o render do flyer lê fontes e logos do disco (fs), que o rastreamento do build não
+  // enxerga. Sem isto, a prévia e o "Gerar final" falham no container standalone.
+  outputFileTracingIncludes: {
+    "/api/empregabilidade/flyers/**": ["./src/assets/flyer/**/*"],
+  },
+
   async headers() {
     return [
       {
