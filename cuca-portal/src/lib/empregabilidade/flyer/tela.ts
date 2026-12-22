@@ -1,5 +1,6 @@
 import { normalizarBusca } from "@/lib/empregabilidade/feedback-lista"
 import type { ConteudoFlyer } from "./conteudo"
+import type { TamanhoFlyer } from "./medidas"
 
 // S-EMP-FLY-03: tipos e regras das telas de flyers que não dependem do banco nem do servidor.
 
@@ -114,6 +115,11 @@ const ROTULOS_TAMANHO: Record<string, string> = { retrato: "Feed (1080×1350)", 
 
 export function rotuloTamanho(tamanho: string): string {
     return ROTULOS_TAMANHO[tamanho] ?? tamanho
+}
+
+/** S-EMP-FLY-05 (AC3): nome do arquivo baixado. */
+export function nomeArquivoFlyer(numeroVaga: number | null, tamanho: TamanhoFlyer): string {
+    return `flyer-${numeroVaga ?? "vaga"}-${tamanho === "retrato" ? "feed" : "status"}.png`
 }
 
 /** AC7: o que o histórico mostra de cada evento, além de ação, autor e data. */
