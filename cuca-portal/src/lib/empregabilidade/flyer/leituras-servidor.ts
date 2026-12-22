@@ -60,7 +60,8 @@ export async function lerConfigFlyer(admin: SupabaseClient): Promise<ConfigFlyer
 // Só as colunas que o flyer usa (esta story e a 04, AC2).
 const COLUNAS_VAGA =
     "id, numero_vaga, tipo, status, titulo, tipo_contrato, salario, carga_horaria, beneficios, faixa_etaria, total_vagas, " +
-    "unidade_cuca, unidade_tratamento, cargos_lista, datas_selecao, data_selecao_prevista, liberada_por_usuario, empresa_id"
+    "unidade_cuca, unidade_tratamento, cargos_lista, datas_selecao, data_selecao_prevista, liberada_por_usuario, empresa_id, " +
+    "descricao, requisitos, escolaridade_minima, pcd_vaga, pcd_tipo, observacoes_selecao"
 
 export type VagaComEmpresa = { vaga: VagaFlyer; empresa: EmpresaFlyer }
 

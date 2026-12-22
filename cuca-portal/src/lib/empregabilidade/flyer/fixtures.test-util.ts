@@ -30,6 +30,12 @@ const base: VagaFlyer = {
     data_selecao_prevista: null,
     liberada_por_usuario: null,
     empresa_id: "00000000-0000-4000-8000-0000000000e1",
+    descricao: null,
+    requisitos: null,
+    escolaridade_minima: null,
+    pcd_vaga: false,
+    pcd_tipo: null,
+    observacoes_selecao: null,
 }
 
 export function vaga(campos: Partial<VagaFlyer> = {}): VagaFlyer {

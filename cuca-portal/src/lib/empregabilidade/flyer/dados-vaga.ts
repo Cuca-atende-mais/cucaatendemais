@@ -26,6 +26,13 @@ export type VagaFlyer = {
     data_selecao_prevista: string | null
     liberada_por_usuario: string | null
     empresa_id: string | null
+    // Só para a IA escrever a copy (prompt.ts); o template não mostra estes campos direto.
+    descricao: string | null
+    requisitos: string | null
+    escolaridade_minima: string | null
+    pcd_vaga: boolean | null
+    pcd_tipo: string | null
+    observacoes_selecao: string | null
 }
 
 export type EmpresaFlyer = { nome: string | null; nome_fantasia: string | null }
@@ -88,9 +95,17 @@ export function nomeUnidadeFlyer(vaga: Pick<VagaFlyer, "unidade_cuca" | "unidade
 // Sufixo societário no fim do nome, com o que vier antes (espaço, ponto, vírgula, hífen).
 const SUFIXO_SOCIETARIO = /[\s.,\-–]+(LTDA|ME|EPP|EIRELI|S\/A|S\.A\.?|S\s?A)\.?\s*$/i
 
-/** AC2: nome inicial da empresa a partir da razão social, sem sufixos societários. A 04 usa na criação. */
+// CNPJ ou CPF dentro da razão social, comum em MEI ("12.345.678 FULANO DE TAL", "FULANA - 12.345.678/0001-90").
+// Sai do nome: não pode ir para o flyer, e o schema da copy recusaria o nome por parecer telefone.
+function semDocumento(nome: string): string {
+    const sem = nome.replace(/\d[\d./-]*\d/g, trecho => (trecho.replace(/\D/g, "").length >= 8 ? " " : trecho))
+    // Sem o documento, sobra o separador da ponta ("LTDA -"), que esconderia o sufixo societário.
+    return sem === nome ? nome : limpar(sem).replace(/^[\s.,\-–]+|[\s,\-–]+$/g, "")
+}
+
+/** AC2: nome inicial da empresa a partir da razão social, sem CNPJ/CPF e sem sufixos societários. A 04 usa na criação. */
 export function nomeEmpresaInicial(razaoSocial: string | null | undefined): string {
-    let nome = limpar(razaoSocial)
+    let nome = semDocumento(limpar(razaoSocial))
     for (let anterior = ""; anterior !== nome; ) {
         anterior = nome
         nome = nome.replace(SUFIXO_SOCIETARIO, "")
