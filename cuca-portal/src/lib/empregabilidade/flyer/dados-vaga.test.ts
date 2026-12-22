@@ -192,3 +192,14 @@ describe("linha do local e telefone (AC2, AC4)", () => {
         }
     })
 })
+
+describe("nomeEmpresaInicial com CNPJ ou CPF na razão social", () => {
+    it.each([
+        ["12.345.678 FULANO DE TAL SILVA", "FULANO DE TAL SILVA"],
+        ["FULANA GASTRONOMIA MEI - 12.345.678/0001-90", "FULANA GASTRONOMIA MEI"],
+        ["BELTRANO DE SOUZA 01234567890", "BELTRANO DE SOUZA"],
+        ["COMERCIAL XPTO LTDA - 12.345.678/0001-90", "COMERCIAL XPTO"],
+        ["PRAIA DO FUTURO 2 SM LTDA", "PRAIA DO FUTURO 2 SM"],
+        ["12.345.678/0001-90", ""],
+    ])("%s → %s", (razao, esperado) => expect(nomeEmpresaInicial(razao)).toBe(esperado))
+})

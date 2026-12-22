@@ -19,6 +19,7 @@ describe("rótulos", () => {
     it("classificador_emprego tem nome legível e Whisper sem espaço sobrando", () => {
         expect(rotuloFeature("classificador_emprego")).toBe("Institucional (classificador de emprego)")
         expect(rotuloFeature("transcription")).toBe("Transcrição (Whisper)")
+        expect(rotuloFeature("empregabilidade_flyer")).toBe("Empregabilidade (flyer)")
         expect(rotuloFeature("feature_nova")).toBe("feature_nova")
     })
 

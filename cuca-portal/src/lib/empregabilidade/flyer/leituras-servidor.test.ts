@@ -73,6 +73,9 @@ describe("lerVagaFlyer (AC16)", () => {
         expect(r?.vaga.titulo).toBe("Garçom")
         expect(r?.empresa.nome).toBe("THCC ALIMENTOS LTDA")
         expect(chamadas[0].colunas).not.toContain("*")
+        // Campos que só a IA usa: sem eles, a copy sairia sem as atividades e os requisitos do cadastro.
+        const colunas = chamadas[0].colunas!.split(", ")
+        for (const c of ["descricao", "requisitos", "escolaridade_minima", "pcd_vaga", "pcd_tipo", "observacoes_selecao"]) expect(colunas).toContain(c)
         expect(chamadas[1].colunas).toBe("nome, nome_fantasia")
     })
 

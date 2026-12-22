@@ -25,6 +25,7 @@ export const FEATURE_LABEL: Record<string, string> = {
     ouvidoria: "Ouvidoria (manifestação)",
     empregabilidade_cargos: "Empregabilidade (cargos)",
     empregabilidade_rota: "Empregabilidade (troca de rota)",
+    empregabilidade_flyer: "Empregabilidade (flyer)",
     classificador_emprego: "Institucional (classificador de emprego)",
     classificacao_rota: "Institucional (escolha da unidade)",
     interpretacao_programacao: "Institucional (leitura da pergunta de programação)",
