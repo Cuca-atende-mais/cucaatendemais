@@ -4,8 +4,9 @@ import { useRef, useState } from "react"
 import Link from "next/link"
 import { useParams, useRouter } from "next/navigation"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
-import { Copy, ImageUp, Loader2, Sparkles, Trash2 } from "lucide-react"
+import { Copy, ImageDown, ImageUp, Loader2, Sparkles, Trash2 } from "lucide-react"
 import toast from "react-hot-toast"
+import { BaixarFlyer } from "@/components/empregabilidade/flyers/baixar-flyer"
 import { ExcluirFlyerDialog } from "@/components/empregabilidade/flyers/excluir-flyer"
 import { chaveHistorico, HistoricoFlyer } from "@/components/empregabilidade/flyers/historico-flyer"
 import { PreviaFlyer } from "@/components/empregabilidade/flyers/previa-flyer"
@@ -24,7 +25,7 @@ import { EPM_FLYER } from "@/lib/rbac/catalogo-empregabilidade-gestao"
 
 // S-EMP-FLY-03 (AC4): página do flyer. Toda mudança é gravada na hora pelas rotas; a tela só relê o que ficou salvo.
 
-type Acao = { tipo: "ajuste"; pedido: string } | { tipo: "enviar-logo"; arquivo: File } | { tipo: "remover-logo" }
+type Acao = { tipo: "ajuste"; pedido: string } | { tipo: "enviar-logo"; arquivo: File } | { tipo: "remover-logo" } | { tipo: "gerar-final" }
 
 export default function FlyerPage() {
     const { id } = useParams<{ id: string }>()
@@ -33,6 +34,8 @@ export default function FlyerPage() {
     const { loading, hasPermission } = useUser()
     const podeVer = hasPermission(EPM_FLYER.ver, "read")
     const podeAjustar = hasPermission(EPM_FLYER.ajustar, "read")
+    const podeFinalizar = hasPermission(EPM_FLYER.finalizar, "read")
+    const podeExportar = hasPermission(EPM_FLYER.exportar, "read")
     const podeExcluir = hasPermission(EPM_FLYER.excluir, "read")
     const podeVerHistorico = hasPermission(EPM_FLYER.historicoVer, "read")
 
@@ -41,6 +44,8 @@ export default function FlyerPage() {
     const [erro, setErro] = useState<string | null>(null)
     const [aConfirmar, setAConfirmar] = useState<Acao | null>(null)
     const [excluir, setExcluir] = useState(false)
+    // Gerar final não muda `atualizado_em`, mas usa o cadastro atual da vaga: a prévia recarrega para mostrar o mesmo.
+    const [finaisGerados, setFinaisGerados] = useState(0)
     // Pega o segundo clique antes de a tela redesenhar: cada ajuste é uma chamada paga.
     const trava = useRef(false)
     const seletorLogo = useRef<HTMLInputElement>(null)
@@ -72,6 +77,10 @@ export default function FlyerPage() {
                 corpo.append("logo", acao.arquivo)
                 await chamarFlyer(`${base}/logo`, { method: "POST", body: corpo }, "Não foi possível enviar a logo.")
                 toast.success("Logo enviada.")
+            } else if (acao.tipo === "gerar-final") {
+                await chamarFlyer(`${base}/gerar-final`, { method: "POST" }, "Não foi possível gerar o flyer final. Tente de novo.")
+                setFinaisGerados(n => n + 1)
+                toast.success("Flyer final gerado.")
             } else {
                 await chamarFlyer(`${base}/logo`, { method: "DELETE" }, "Não foi possível remover a logo.")
                 toast.success("Logo removida.")
@@ -118,6 +127,7 @@ export default function FlyerPage() {
             toast.error("Não foi possível copiar. Selecione o texto e copie.")
         }
     }
+    const final = flyer.status === "final"
     const rascunhoEditavel = podeAjustar && flyer.status === "rascunho"
     const ocupado = executando !== null
 
@@ -151,11 +161,39 @@ export default function FlyerPage() {
             <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(0,24rem)]">
                 <Card>
                     <CardHeader className="pb-3"><CardTitle className="text-base">Prévia</CardTitle></CardHeader>
-                    <CardContent><PreviaFlyer flyerId={flyer.id} versao={flyer.atualizado_em} /></CardContent>
+                    <CardContent><PreviaFlyer flyerId={flyer.id} versao={`${flyer.atualizado_em}|${finaisGerados}`} /></CardContent>
                 </Card>
 
                 <div className="space-y-6">
                     {erro && <p role="alert" className="rounded-md border border-destructive/30 bg-destructive/10 p-3 text-sm">{erro}</p>}
+
+                    {(podeFinalizar || (final && podeExportar)) && (
+                        <Card>
+                            <CardHeader className="pb-3"><CardTitle className="text-base">Flyer final</CardTitle></CardHeader>
+                            <CardContent className="space-y-3">
+                                {podeFinalizar && (
+                                    <>
+                                        <p className="text-sm text-muted-foreground">
+                                            {final
+                                                ? "As imagens estão prontas. Se o cadastro da vaga mudou, gere de novo para atualizar."
+                                                : "Confira a prévia nos dois tamanhos e gere as imagens para baixar."}
+                                        </p>
+                                        <Button className="h-11 w-full md:h-9" variant={final ? "outline" : "default"} disabled={ocupado} onClick={() => void executar({ tipo: "gerar-final" })}>
+                                            {executando === "gerar-final"
+                                                ? <><Loader2 className="h-4 w-4 mr-2 animate-spin" aria-hidden /> Gerando o final…</>
+                                                : <><ImageDown className="h-4 w-4 mr-2" aria-hidden /> {final ? "Gerar final de novo" : "Gerar final"}</>}
+                                        </Button>
+                                    </>
+                                )}
+                                {final && podeExportar && (
+                                    <BaixarFlyer
+                                        flyerId={flyer.id} disabled={ocupado}
+                                        onTentativa={() => { void refetch(); void qc.invalidateQueries({ queryKey: chaveHistorico(id) }) }}
+                                    />
+                                )}
+                            </CardContent>
+                        </Card>
+                    )}
 
                     {podeAjustar && (
                         <Card>

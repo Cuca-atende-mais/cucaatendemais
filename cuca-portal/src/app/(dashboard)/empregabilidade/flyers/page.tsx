@@ -4,6 +4,7 @@ import { useMemo, useState } from "react"
 import Link from "next/link"
 import { useQuery } from "@tanstack/react-query"
 import { ChevronLeft, ChevronRight, Plus, Trash2 } from "lucide-react"
+import { BaixarFlyer } from "@/components/empregabilidade/flyers/baixar-flyer"
 import { ExcluirFlyerDialog } from "@/components/empregabilidade/flyers/excluir-flyer"
 import { SeloStatusFlyer } from "@/components/empregabilidade/flyers/selo-status-flyer"
 import { Button } from "@/components/ui/button"
@@ -24,6 +25,7 @@ export default function FlyersPage() {
     const { loading, hasPermission } = useUser()
     const podeVer = hasPermission(EPM_FLYER.ver, "read")
     const podeCriar = hasPermission(EPM_FLYER.criar, "read")
+    const podeExportar = hasPermission(EPM_FLYER.exportar, "read")
     const podeExcluir = hasPermission(EPM_FLYER.excluir, "read")
 
     const [status, setStatus] = useState<StatusFlyer | "todos">("todos")
@@ -54,6 +56,9 @@ export default function FlyersPage() {
         >
             <Trash2 className="h-4 w-4" aria-hidden />
         </Button>
+    )
+    const botaoBaixar = (f: FlyerDaLista) => podeExportar && f.status === "final" && (
+        <BaixarFlyer flyerId={f.id} menuDe={nomeDaVaga(f.vaga)} onTentativa={() => void refetch()} />
     )
     const quem = (nome: string | null, data: string | null) => nome && data
         ? <><span className="block break-words">{nome}</span><span className="block text-xs text-muted-foreground">{dataHora(data)}</span></>
@@ -124,6 +129,7 @@ export default function FlyersPage() {
                                                 <span className="block text-xs text-muted-foreground">Final gerado por {f.finalizado_por_nome} em {dataHora(f.finalizado_em)}</span>
                                             )}
                                         </Link>
+                                        {botaoBaixar(f)}
                                         {botaoExcluir(f)}
                                     </li>
                                 ))}
@@ -138,7 +144,7 @@ export default function FlyersPage() {
                                             <TableHead>Status</TableHead>
                                             <TableHead>Criado por</TableHead>
                                             <TableHead>Final gerado por</TableHead>
-                                            {podeExcluir && <TableHead><span className="sr-only">Ações</span></TableHead>}
+                                            {(podeExcluir || podeExportar) && <TableHead><span className="sr-only">Ações</span></TableHead>}
                                         </TableRow>
                                     </TableHeader>
                                     <TableBody>
@@ -152,7 +158,7 @@ export default function FlyersPage() {
                                                 <TableCell><SeloStatusFlyer status={f.status} /></TableCell>
                                                 <TableCell className="whitespace-normal">{quem(f.criado_por_nome, f.criado_em)}</TableCell>
                                                 <TableCell className="whitespace-normal">{quem(f.finalizado_por_nome, f.finalizado_em)}</TableCell>
-                                                {podeExcluir && <TableCell className="text-right">{botaoExcluir(f)}</TableCell>}
+                                                {(podeExcluir || podeExportar) && <TableCell className="whitespace-nowrap text-right">{botaoBaixar(f)}{botaoExcluir(f)}</TableCell>}
                                             </TableRow>
                                         ))}
                                     </TableBody>
